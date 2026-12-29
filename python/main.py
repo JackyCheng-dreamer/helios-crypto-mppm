@@ -1,25 +1,25 @@
 """Live crypto trading bot for predicted-crypto-week-02 (Python 3.13, stdlib only).
 
-V3 architecture targeting annualized MPPM(gamma=10) over 8 UTC calendar-day splits:
-- Defaults to 8 highest-volume Hyperliquid perpetuals on predicted.gg (ALLOW_PERPS=1 by default;
-  explicit ALLOW_PERPS=0/false/no falls back to spot-only BTC-USD style allowlist).
-- Zero-warmup 5m historical candle seeding from Hyperliquid candleSnapshot (and Kraken OHLC for spot)
-  paired with intra-bar 5m bucket updates from live Hyperliquid L2 book + metaAndAssetCtxs funding.
-- UTC-day profit banking & loss cooldown anchored to GET /v1/agents/<handle>/window open_equity
-  (with persisted UTC-day fallback & rollover reset): +2.4% anytime or +1.0% at utc_hour >= 20
-  locks flat until next UTC day; -0.85% triggers 4h cooldown; -1.2% locks flat until next UTC day.
-- Signed PositionInfo (avg_cost first, negative qty for shorts), /v1/instruments step-size alignment
-  via Decimal ROUND_FLOOR with PERP_SPEC_DEFAULTS fallback, and exact position_effect open/close
-  perp order payloads (qty only, never notional, no direct long-to-short flips).
-- Anti-churn bidirectional funding-aware trend (15m/45m/2h, entry_z=1.00, exit_z=0.30,
-  min_trend_return=0.0028, min_hold_sec=900s suppressing only trend_exit_hysteresis), top 4
-  concurrent positions by abs(trend_z), 22% per-asset (24% hard) / 88% gross (92% hard),
-  -1.3% stop-loss, trailing profit lock (+0.95%/0.38%/+0.40%), 2-tranche staged entry, 1.8% DD
-  throttle, 3.5% DD flatten/halt, and 100% deterministic mf1.<commit8>.<n> order tagging.
+Helios Crypto v4 (`C10_mr4h_0.36x_tr20`): closed-1h 4h-Exhaustion-Turn Mean-Reversion targeting
+annualized MPPM(gamma=10) over 8 UTC calendar-day splits:
+- 10 highest-volume Hyperliquid perpetuals on predicted.gg (BTC, ETH, HYPE, ZEC, SOL, NEAR, XRP,
+  DOGE, ADA, UNI; ALLOW_PERPS=0/false/no falls back to spot-only BTC-USD style allowlist).
+- Fetches 32h of Hyperliquid 1h candleSnapshot bars and strictly drops any open trailing candle so
+  signals run ONLY on closed 1h bars (>= 25 closes), paired with live l2Book mid turn_intact guard
+  and metaAndAssetCtxs hourly funding/volume metadata.
+- Sizing: MAX_POSITIONS=3 ranked by abs(mr_score), TARGET_ASSET_FRAC=0.36 (0.40 hard cap),
+  MAX_SINGLE_ORDER_FRAC=0.24 (2-leg staged entry/exit via cap_qty_to_order_usd + min_qty dust
+  guard), MAX_GROSS_FRAC=1.08 (1.12 hard cap), and persistent 2-leg close latch (pending_exits).
+- Risk guards: live 30s stop-loss (-2.2%, 1h cd), trailing profit lock (+2.0% arm, 0.70% giveback,
+  +0.40% floor, 4h cd), 2h min hold before signal exit, 18h max hold (4h cd), legacy v3 cleanup,
+  UTC-day profit banking (+3.8% anytime, +1.7% at utc_hour >= 20), one-shot 4h loss cooldown
+  (-1.0%), full-day loss lock (-1.5%), account DD throttle (1.8%) / halt (3.5%), SIGHUP ignored.
+- Order discipline: mf1.<commit8>.<n> wall-clock-floored monotonic tagging saved BEFORE POST
+  /v1/orders, mf1: bind order cancellation protection, exact Decimal ROUND_FLOOR qty +
+  position_effect ("open"/"close") on perps (never notional, no direct flips).
 
 Uses real predicted.gg OpenAPI endpoints only: GET /v1/account, GET /v1/positions,
-GET /v1/instruments, GET /v1/agents/<handle>/window, POST /v1/orders. Never commit API keys
-or live state files.
+GET /v1/instruments, GET /v1/agents/<handle>/window, POST /v1/orders.
 """
 
 from __future__ import annotations
@@ -34,6 +34,7 @@ import math
 import os
 from pathlib import Path
 import re
+import signal
 import sys
 import time
 from typing import Any, Callable, Mapping, Sequence
@@ -42,6 +43,8 @@ from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
 COMPETITION_SLUG = "predicted-crypto-week-02"
+STRATEGY_VERSION = "v4"
+STRATEGY_NAME = "C10_mr4h_0.36x_tr20"
 RACE_START_ISO = "2026-12-28T21:54:00Z"
 RACE_END_ISO = "2027-01-04T21:54:00Z"
 GENESIS_AFTER_ISO = "2026-12-26T18:30:00Z"
@@ -49,25 +52,41 @@ DEFAULT_BASE_URL = "https://api.predicted.gg"
 HYPERLIQUID_INFO_URL = "https://api.hyperliquid.xyz/info"
 KRAKEN_TICKER_URL = "https://api.kraken.com/0/public/Ticker"
 KRAKEN_OHLC_URL = "https://api.kraken.com/0/public/OHLC"
-USER_AGENT = "predicted-crypto-week-02-mppm-bot/3.0"
+USER_AGENT = "predicted-crypto-week-02-mppm-bot/4.0"
 
 ASSET_CLASS = "crypto"
 TIME_IN_FORCE = "gtc"
 QTY_DECIMALS = 6
 UNIT_MULTIPLIER = 1.0
-BAR_SEC = 300
+
+# Closed-1h candle & mean-reversion signal parameters
+BAR_SEC = 3600
+CANDLE_INTERVAL = "1h"
+CANDLE_LOOKBACK_HOURS = 32
+MIN_CLOSED_BARS = 25
 HISTORY_SEED_BARS = 60
 HISTORY_MAXLEN = 128
+MR_VOL_FLOOR = 0.0015
+MR_ENTRY_Z = 1.60
+MR_DECAY_EXIT_SCORE = -0.20
+MR_REVERSION_EXIT_SCORE = -0.50
+MAX_FUNDING_HOURLY = 0.0003
 
 MPPM_GAMMA_PRIMARY = 10.0
 MPPM_GAMMA_SECONDARY = 3.0
 PERIODS_PER_YEAR = 365.0
 RUIN_FLOOR_MPPM = -100.0
 
-HARD_MAX_ASSET_FRAC = 0.24
-HARD_MAX_GROSS_EXPOSURE = 0.92
-EXCHANGE_MAX_ORDER_FRAC = 0.24
-MAX_CONCURRENT_POSITIONS = 4
+TARGET_ASSET_FRAC = 0.36
+HARD_MAX_ASSET_FRAC = 0.40
+MAX_SINGLE_ORDER_FRAC = 0.24
+EXCHANGE_MAX_ORDER_FRAC = MAX_SINGLE_ORDER_FRAC
+MAX_GROSS_FRAC = 1.08
+HARD_MAX_GROSS_EXPOSURE = 1.12
+MAX_POSITIONS = 3
+MAX_CONCURRENT_POSITIONS = MAX_POSITIONS
+MIN_HOLD_SEC = 7200.0
+MAX_HOLD_SEC = 64800.0
 MIN_WINDOW_FILLS = 10
 MIN_TAGGED_SHARE = 0.80
 
@@ -90,7 +109,10 @@ DEFAULT_SYMBOLS: tuple[str, ...] = (
     "NEAR-PERP.HYPERLIQUID",
     "XRP-PERP.HYPERLIQUID",
     "DOGE-PERP.HYPERLIQUID",
+    "ADA-PERP.HYPERLIQUID",
+    "UNI-PERP.HYPERLIQUID",
 )
+UNIVERSE: tuple[str, ...] = DEFAULT_SYMBOLS
 
 PERP_SPEC_DEFAULTS: dict[str, tuple[str, str]] = {
     "BTC": ("0.00001", "0.00001"),
@@ -188,7 +210,13 @@ class CryptoGuardError(ValueError):
 
 
 class TaggingError(ValueError):
-    """Raised when commit8 or client_order_id violates repo-to-tape tagging format."""
+    """Raised when commit8, client_order_id, or bind-order protection rules are violated."""
+
+
+def install_signal_handlers() -> None:
+    """Ignore SIGHUP so detached daemon sessions survive SSH/terminal hangup."""
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
 
 
 def parse_iso_ts(value: str) -> float:
@@ -267,6 +295,16 @@ def is_allowed_crypto_symbol(symbol: str, allow_perps: bool = True) -> bool:
     return False
 
 
+def is_protected_bind_order(client_order_id: str) -> bool:
+    """Bind orders (client_order_id starting with 'mf1:') must NEVER be cancelled."""
+    return str(client_order_id).strip().startswith("mf1:")
+
+
+def assert_not_bind_order(client_order_id: str) -> None:
+    if is_protected_bind_order(client_order_id):
+        raise TaggingError(f"Refusing to cancel protected bind order client_order_id={client_order_id!r}")
+
+
 def assert_crypto_order(order_request: Mapping[str, Any], allow_perps: bool = True) -> None:
     asset_class = order_request.get("asset_class")
     if asset_class != ASSET_CLASS:
@@ -305,9 +343,7 @@ def floor_usd(amount: float) -> float:
 
 
 def _decimal_to_plain(d: Decimal) -> str:
-    if not d.is_finite():
-        return "0"
-    if d == 0:
+    if not d.is_finite() or d == 0:
         return "0"
     plain = format(d, "f")
     if "." in plain:
@@ -352,7 +388,6 @@ def normalize_signed_decimal_str(raw: Any) -> str:
     if not d.is_finite() or d == 0:
         return "0"
     if SIGNED_DECIMAL_RE.fullmatch(text):
-        # Preserve non-zero signed plain strings without scientific notation.
         return text if text != "-0" else "0"
     plain = _decimal_to_plain(d)
     return plain if SIGNED_DECIMAL_RE.fullmatch(plain) and Decimal(plain) != 0 else "0"
@@ -408,6 +443,54 @@ def format_qty_for_instrument(
     return plain if DECIMAL_RE.fullmatch(plain) and Decimal(plain) > 0 else "0"
 
 
+def cap_qty_to_order_usd(
+    qty: float | str | Decimal,
+    price: float,
+    max_order_usd: float,
+    qty_increment: str | None,
+    min_qty: str | None,
+) -> str:
+    """Cap qty to max_order_usd / price via exact Decimal division, floored to qty_increment."""
+    if isinstance(qty, bool) or not (math.isfinite(price) and price > 0.0 and math.isfinite(max_order_usd) and max_order_usd > 0.0):
+        return "0"
+    try:
+        d_qty = qty if isinstance(qty, Decimal) else Decimal(str(qty).strip())
+    except InvalidOperation:
+        return "0"
+    if not d_qty.is_finite() or d_qty <= 0:
+        return "0"
+    d_cap = Decimal(str(max_order_usd)) / Decimal(str(price))
+    return format_qty_for_instrument(min(d_qty, d_cap), qty_increment, min_qty)
+
+
+def _step_down_for_tradeable_remainder(
+    pos_abs_qty_text: str,
+    close_qty_text: str,
+    qty_increment: str | None,
+    min_qty: str | None,
+) -> str:
+    """If a clipped exit leaves 0 < remainder < min_qty, step close_qty down so Leg 2 stays tradeable."""
+    min_text = normalize_decimal_str(min_qty) if min_qty is not None else "0"
+    inc_text = normalize_decimal_str(qty_increment) if qty_increment is not None else "0"
+    if min_text == "0":
+        return close_qty_text
+    try:
+        d_pos = Decimal(pos_abs_qty_text)
+        d_close = Decimal(close_qty_text)
+        d_min = Decimal(min_text)
+        d_inc = Decimal(inc_text) if inc_text != "0" else d_min
+    except InvalidOperation:
+        return close_qty_text
+    rem = d_pos - d_close
+    if rem <= 0 or rem >= d_min or d_pos < (d_min * 2):
+        return close_qty_text
+    # Target close <= d_pos - d_min, aligned to d_inc.
+    adjusted = format_qty_for_instrument(d_pos - d_min, inc_text if inc_text != "0" else None, min_text)
+    if adjusted != "0" and Decimal(adjusted) >= d_min:
+        return adjusted
+    return close_qty_text
+
+
 def compute_mppm(
     daily_returns: Sequence[float],
     rf_returns: Sequence[float] | None = None,
@@ -416,11 +499,7 @@ def compute_mppm(
     liquidations: int = 0,
     close_equities: Sequence[float] | None = None,
 ) -> float:
-    """Compute annualized Manipulation-Proof Performance Measure (Goetzmann et al. 2007).
-
-    Returns -100.0 explicitly on liquidation or ruin split (1 + r_t <= 0 or close_equity <= 0).
-    Uses log-sum-exp for numerical stability at high gamma.
-    """
+    """Compute annualized Manipulation-Proof Performance Measure (Goetzmann et al. 2007)."""
     if liquidations > 0:
         return RUIN_FLOOR_MPPM
     if close_equities is not None:
@@ -475,28 +554,6 @@ def compute_max_drawdown(equity_curve: Sequence[float]) -> float:
     return min(1.0, max(0.0, max_dd))
 
 
-def compute_mppm_optimal_fraction(
-    expected_return: float,
-    variance: float,
-    gamma: float = MPPM_GAMMA_PRIMARY,
-    shrinkage: float = 0.5,
-    max_frac: float = 0.22,
-) -> float:
-    """Fractional CRRA/MPPM sizing: shrinkage * mu / (gamma * var), capped at <= HARD_MAX_ASSET_FRAC."""
-    if not all(math.isfinite(x) for x in (expected_return, variance, gamma, shrinkage, max_frac)):
-        return 0.0
-    cap = min(HARD_MAX_ASSET_FRAC, max(0.0, max_frac))
-    if expected_return <= 0.0 or variance <= 0.0 or gamma <= 0.0 or shrinkage <= 0.0:
-        return 0.0
-    denom = gamma * variance
-    if not math.isfinite(denom) or denom <= 0.0:
-        return 0.0
-    raw = shrinkage * (expected_return / denom)
-    if not math.isfinite(raw):
-        return 0.0
-    return min(cap, max(0.0, raw))
-
-
 def evaluate_fill_pacing(
     window_fills: int,
     now_ts: float,
@@ -549,50 +606,46 @@ class BotConfig:
     poll_sec: int = 30
     bar_sec: int = BAR_SEC
     gamma: float = MPPM_GAMMA_PRIMARY
-    max_asset_frac: float = 0.22
-    max_gross_exposure: float = 0.88
-    max_concurrent_positions: int = MAX_CONCURRENT_POSITIONS
+    max_asset_frac: float = TARGET_ASSET_FRAC
+    max_gross_exposure: float = MAX_GROSS_FRAC
+    max_single_order_frac: float = MAX_SINGLE_ORDER_FRAC
+    max_concurrent_positions: int = MAX_POSITIONS
     allow_perps: bool = True
     min_trade_usd: float = 10.0
     rebalance_band_frac: float = 0.01
-    add_spacing_sec: float = 60.0
-    min_hold_sec: float = 900.0
-    # Signal horizons (5m bars by default: 15m / 45m / 2h) and anti-churn thresholds
-    fast_window: int = 3
-    mid_window: int = 9
-    slow_window: int = 24
-    entry_z: float = 1.00
-    exit_z: float = 0.30
-    min_trend_return: float = 0.0028
-    max_stretch_z: float = 2.50
-    max_bar_z: float = 3.00
-    min_overext_stretch: float = 0.015
-    min_overext_bar_ret: float = 0.006
-    max_daily_vol: float = 0.22
-    min_daily_vol: float = 0.015
-    max_funding_hourly: float = 0.0003
-    sizing_shrinkage: float = 0.50
+    add_spacing_sec: float = 25.0
+    min_hold_sec: float = MIN_HOLD_SEC
+    max_hold_sec: float = MAX_HOLD_SEC
+    # Closed-1h mr4h_turn signal parameters
+    mr_entry_z: float = MR_ENTRY_Z
+    mr_vol_floor: float = MR_VOL_FLOOR
+    mr_decay_exit_score: float = MR_DECAY_EXIT_SCORE
+    mr_reversion_exit_score: float = MR_REVERSION_EXIT_SCORE
+    max_funding_hourly: float = MAX_FUNDING_HOURLY
     # Quote quality guards
     max_spread_bps: float = 15.0
     max_quote_age_sec: float = 120.0
     min_volume_24h_usd: float = 3_000_000.0
-    max_tick_jump: float = 0.20
-    # Per-position & account risk controls
-    stop_loss_pct: float = 0.013
-    trailing_activate_pct: float = 0.0095
-    trailing_giveback_pct: float = 0.0038
-    trailing_floor_pct: float = 0.0040
-    cooldown_sec: float = 1800.0
+    max_tick_jump: float = 0.25
+    # Per-position exits & cooldowns
+    stop_loss_pct: float = 0.022
     stop_loss_cooldown_sec: float = 3600.0
+    trailing_activate_pct: float = 0.020
+    trailing_giveback_pct: float = 0.0070
+    trailing_floor_pct: float = 0.0040
+    trailing_cooldown_sec: float = 14_400.0
+    max_hold_cooldown_sec: float = 14_400.0
+    cooldown_sec: float = 1800.0
+    # Account-level drawdown controls
     drawdown_throttle_pct: float = 0.018
     max_drawdown_halt: float = 0.035
     # UTC-day profit banking & loss cooldown (aligned to 00:00:00 UTC splits)
-    utc_day_profit_bank_pct: float = 0.024
+    utc_day_profit_bank_pct: float = 0.038
     utc_day_late_hour: int = 20
-    utc_day_late_profit_bank_pct: float = 0.010
-    utc_day_loss_cooldown_pct: float = 0.0085
+    utc_day_late_profit_bank_pct: float = 0.017
+    utc_day_loss_cooldown_pct: float = 0.010
     utc_day_loss_cooldown_sec: float = 14_400.0
-    utc_day_loss_lock_pct: float = 0.012
+    utc_day_loss_lock_pct: float = 0.015
     window_cache_ttl_sec: float = 300.0
     agent_handle: str = ""
     # Feed & persistence
@@ -608,18 +661,24 @@ class BotConfig:
         object.__setattr__(self, "bar_sec", max(60, int(self.bar_sec)))
         object.__setattr__(self, "max_concurrent_positions", max(1, int(self.max_concurrent_positions)))
         object.__setattr__(self, "min_hold_sec", max(0.0, float(self.min_hold_sec)))
+        object.__setattr__(self, "max_hold_sec", max(self.min_hold_sec, float(self.max_hold_sec)))
         if not math.isfinite(self.gamma) or self.gamma <= 0.0:
             raise ValueError("gamma must be a positive finite number")
-        if not math.isfinite(self.max_asset_frac) or not math.isfinite(self.max_gross_exposure):
-            raise ValueError("max_asset_frac and max_gross_exposure must be finite numbers")
+        if not all(
+            math.isfinite(x) for x in (self.max_asset_frac, self.max_gross_exposure, self.max_single_order_frac)
+        ):
+            raise ValueError("exposure caps must be finite numbers")
         object.__setattr__(self, "max_asset_frac", min(HARD_MAX_ASSET_FRAC, max(0.01, float(self.max_asset_frac))))
         object.__setattr__(
             self,
             "max_gross_exposure",
             min(HARD_MAX_GROSS_EXPOSURE, max(0.01, float(self.max_gross_exposure))),
         )
-        if self.fast_window < 2 or self.mid_window <= self.fast_window or self.slow_window <= self.mid_window:
-            raise ValueError("Require 2 <= fast_window < mid_window < slow_window")
+        object.__setattr__(
+            self,
+            "max_single_order_frac",
+            min(MAX_SINGLE_ORDER_FRAC, max(0.01, float(self.max_single_order_frac))),
+        )
 
 
 @dataclass(frozen=True)
@@ -657,15 +716,14 @@ class SignalDecision:
     action: str
     reason: str
     target_frac: float
-    trend_z: float | None = None
-    ret_fast: float | None = None
-    ret_mid: float | None = None
-    ret_slow: float | None = None
-    sigma_daily: float | None = None
-    stretch_z: float | None = None
-    last_bar_z: float | None = None
+    mr_score: float = 0.0
+    zf: float | None = None
+    r1: float | None = None
+    rf: float | None = None
+    sh: float | None = None
+    turn_intact: bool | None = None
     pnl_pct: float | None = None
-    peak_pnl_pct: float | None = None
+    peak_ret: float | None = None
     funding_hourly: float | None = None
 
 
@@ -706,15 +764,6 @@ def validate_quote(
     return True, "ok"
 
 
-def _sample_std(values: Sequence[float]) -> float:
-    n = len(values)
-    if n < 2:
-        return 0.0
-    mean = sum(values) / float(n)
-    var = sum((x - mean) ** 2 for x in values) / float(n - 1)
-    return math.sqrt(max(0.0, var))
-
-
 def compute_position_pnl_pct(position: PositionInfo, current_price: float) -> float | None:
     if (
         position.qty == 0.0
@@ -730,6 +779,62 @@ def compute_position_pnl_pct(position: PositionInfo, current_price: float) -> fl
     return (position.entry_price - current_price) / position.entry_price
 
 
+def compute_mr4h_signal(
+    closes: Sequence[float],
+    live_mid: float | None = None,
+    *,
+    entry_z: float = MR_ENTRY_Z,
+    vol_floor: float = MR_VOL_FLOOR,
+) -> dict[str, Any]:
+    """Compute closed-1h 4h-Exhaustion-Turn Mean-Reversion (mr4h_turn) features and score."""
+    if len(closes) < MIN_CLOSED_BARS:
+        return {"ready": False, "reason": f"insufficient_bars:{len(closes)}/{MIN_CLOSED_BARS}"}
+    c = [float(p) for p in closes[-MIN_CLOSED_BARS:]]
+    if any((not math.isfinite(p) or p <= 0.0) for p in c):
+        return {"ready": False, "reason": "invalid_history"}
+
+    rets = [math.log(c[i] / c[i - 1]) for i in range(len(c) - 24, len(c))]
+    mean_r = sum(rets) / len(rets)
+    sh = max(vol_floor, math.sqrt(sum((x - mean_r) ** 2 for x in rets) / len(rets)))
+    rf = c[-1] / c[-5] - 1.0
+    zf = rf / (sh * 2.0)
+    r1 = c[-1] / c[-2] - 1.0
+    if live_mid is None:
+        eff_mid = c[-1]
+        turn_intact = ((eff_mid / c[-2] - 1.0) * zf) < 0.0
+    elif math.isfinite(live_mid) and live_mid > 0.0:
+        turn_intact = ((live_mid / c[-2] - 1.0) * zf) < 0.0
+    else:
+        turn_intact = False
+
+    if abs(zf) >= entry_z and (zf * r1) < 0.0 and turn_intact:
+        mr_score = -zf
+    else:
+        mr_score = 0.0
+    return {
+        "ready": True,
+        "reason": "ok",
+        "mr_score": mr_score,
+        "zf": zf,
+        "rf": rf,
+        "r1": r1,
+        "sh": sh,
+        "turn_intact": turn_intact,
+    }
+
+
+def cooldown_for_exit_reason(reason: str, cfg: BotConfig) -> float:
+    if reason.startswith("stop_loss:"):
+        return cfg.stop_loss_cooldown_sec
+    if reason.startswith("trailing_profit_lock:"):
+        return cfg.trailing_cooldown_sec
+    if reason.startswith("max_hold:"):
+        return cfg.max_hold_cooldown_sec
+    if reason.startswith("utc_day_") or reason == "circuit_breaker_halt" or reason == "legacy_v3_cleanup":
+        return 0.0
+    return cfg.cooldown_sec
+
+
 def evaluate_signal(
     symbol: str,
     closes: Sequence[float],
@@ -739,69 +844,64 @@ def evaluate_signal(
     circuit_breaker_halted: bool = False,
     drawdown_scale: float = 1.0,
     funding_hourly: float | None = None,
-    peak_pnl_pct: float | None = None,
+    peak_ret: float | None = None,
     hold_sec: float | None = None,
     force_flatten_reason: str = "",
+    live_mid: float | None = None,
+    pending_exit_reason: str = "",
+    is_legacy_position: bool = False,
 ) -> SignalDecision:
     pos = position if position is not None else PositionInfo()
     has_long = pos.qty > 0.0
     has_short = pos.qty < 0.0
     is_holding = has_long or has_short
+    pos_sign = 1.0 if has_long else (-1.0 if has_short else 0.0)
     exit_action = "exit_long" if has_long else "exit_short"
     hold_action = "hold_long" if has_long else "hold_short"
-    current_price = closes[-1] if closes else 0.0
+    eff_price = live_mid if (live_mid is not None and math.isfinite(live_mid) and live_mid > 0.0) else (closes[-1] if closes else 0.0)
     clean_funding = funding_hourly if (funding_hourly is not None and math.isfinite(funding_hourly)) else None
-    in_min_hold = (
-        is_holding
-        and hold_sec is not None
-        and math.isfinite(hold_sec)
-        and hold_sec < cfg.min_hold_sec
-    )
+    dd_scale = max(0.0, min(1.0, drawdown_scale))
 
-    pnl_pct = compute_position_pnl_pct(pos, current_price)
+    pnl_pct = compute_position_pnl_pct(pos, eff_price)
     eff_peak: float | None = None
     if is_holding:
-        if peak_pnl_pct is not None and math.isfinite(peak_pnl_pct):
-            eff_peak = peak_pnl_pct
+        if peak_ret is not None and math.isfinite(peak_ret):
+            eff_peak = peak_ret
         if pnl_pct is not None:
             eff_peak = pnl_pct if eff_peak is None else max(eff_peak, pnl_pct)
 
-    # Immediate safety exits run even during warmup and bypass min_hold_sec.
-    if circuit_breaker_halted:
-        if is_holding:
-            return SignalDecision(
-                symbol=symbol,
-                action=exit_action,
-                reason="circuit_breaker_halt",
-                target_frac=0.0,
-                pnl_pct=pnl_pct,
-                peak_pnl_pct=eff_peak,
-                funding_hourly=clean_funding,
-            )
+    # Latched 2-leg close finishes unconditionally before any signal or hold logic.
+    if is_holding and pending_exit_reason:
         return SignalDecision(
             symbol=symbol,
-            action="hold_flat",
+            action=exit_action,
+            reason=pending_exit_reason,
+            target_frac=0.0,
+            pnl_pct=pnl_pct,
+            peak_ret=eff_peak,
+            funding_hourly=clean_funding,
+        )
+
+    # Immediate safety exits run even during warmup and bypass min_hold_sec.
+    if circuit_breaker_halted:
+        return SignalDecision(
+            symbol=symbol,
+            action=exit_action if is_holding else "hold_flat",
             reason="circuit_breaker_halt",
             target_frac=0.0,
+            pnl_pct=pnl_pct,
+            peak_ret=eff_peak,
             funding_hourly=clean_funding,
         )
 
     if force_flatten_reason:
-        if is_holding:
-            return SignalDecision(
-                symbol=symbol,
-                action=exit_action,
-                reason=force_flatten_reason,
-                target_frac=0.0,
-                pnl_pct=pnl_pct,
-                peak_pnl_pct=eff_peak,
-                funding_hourly=clean_funding,
-            )
         return SignalDecision(
             symbol=symbol,
-            action="hold_flat",
+            action=exit_action if is_holding else "hold_flat",
             reason=force_flatten_reason,
             target_frac=0.0,
+            pnl_pct=pnl_pct,
+            peak_ret=eff_peak,
             funding_hourly=clean_funding,
         )
 
@@ -812,7 +912,7 @@ def evaluate_signal(
             reason=f"stop_loss:{pnl_pct:.4f}",
             target_frac=0.0,
             pnl_pct=pnl_pct,
-            peak_pnl_pct=eff_peak,
+            peak_ret=eff_peak,
             funding_hourly=clean_funding,
         )
 
@@ -825,316 +925,179 @@ def evaluate_signal(
                 reason=f"trailing_profit_lock:{pnl_pct:.4f}/peak={eff_peak:.4f}",
                 target_frac=0.0,
                 pnl_pct=pnl_pct,
-                peak_pnl_pct=eff_peak,
+                peak_ret=eff_peak,
                 funding_hourly=clean_funding,
             )
 
-    min_bars = cfg.slow_window + 1
-    if len(closes) < min_bars:
+    if is_holding and hold_sec is not None and math.isfinite(hold_sec) and hold_sec >= cfg.max_hold_sec:
         return SignalDecision(
             symbol=symbol,
-            action=hold_action if is_holding else "warmup",
-            reason=f"insufficient_bars:{len(closes)}/{min_bars}",
+            action=exit_action,
+            reason=f"max_hold:{int(hold_sec)}s",
             target_frac=0.0,
             pnl_pct=pnl_pct,
-            peak_pnl_pct=eff_peak,
+            peak_ret=eff_peak,
             funding_hourly=clean_funding,
         )
 
-    recent = list(closes[-min_bars:])
-    if any((not math.isfinite(p) or p <= 0.0) for p in recent):
+    feats = compute_mr4h_signal(
+        closes,
+        live_mid=live_mid,
+        entry_z=cfg.mr_entry_z,
+        vol_floor=cfg.mr_vol_floor,
+    )
+    if not feats["ready"]:
         return SignalDecision(
             symbol=symbol,
-            action=hold_action if is_holding else "hold_flat",
-            reason="invalid_history",
+            action=hold_action if is_holding else ("warmup" if feats["reason"].startswith("insufficient_bars:") else "hold_flat"),
+            reason=str(feats["reason"]),
             target_frac=0.0,
             pnl_pct=pnl_pct,
-            peak_pnl_pct=eff_peak,
+            peak_ret=eff_peak,
             funding_hourly=clean_funding,
         )
 
-    log_rets = [math.log(recent[i] / recent[i - 1]) for i in range(1, len(recent))]
-    sigma_bar = max(_sample_std(log_rets), 1e-4)
-    baseline_sigma = max(_sample_std(log_rets[:-1]), 1e-4) if len(log_rets) >= 3 else sigma_bar
-    bars_per_day = 86_400.0 / float(cfg.bar_sec)
-    sigma_daily = sigma_bar * math.sqrt(bars_per_day)
+    mr_score = float(feats["mr_score"])
+    zf = float(feats["zf"])
+    rf = float(feats["rf"])
+    r1 = float(feats["r1"])
+    sh = float(feats["sh"])
+    turn_intact = bool(feats["turn_intact"])
 
-    ret_fast = math.log(recent[-1] / recent[-1 - cfg.fast_window])
-    ret_mid = math.log(recent[-1] / recent[-1 - cfg.mid_window])
-    ret_slow = math.log(recent[-1] / recent[-1 - cfg.slow_window])
-
-    z_fast = ret_fast / (sigma_bar * math.sqrt(float(cfg.fast_window)))
-    z_mid = ret_mid / (sigma_bar * math.sqrt(float(cfg.mid_window)))
-    z_slow = ret_slow / (sigma_bar * math.sqrt(float(cfg.slow_window)))
-    trend_z = 0.25 * z_fast + 0.40 * z_mid + 0.35 * z_slow
-
-    sma_slow = sum(recent[-cfg.slow_window:]) / float(cfg.slow_window)
-    log_stretch = math.log(recent[-1] / sma_slow)
-    stretch_z = log_stretch / (baseline_sigma * math.sqrt(float(cfg.slow_window)))
-    last_bar_z = log_rets[-1] / baseline_sigma
-    dd_scale = max(0.0, min(1.0, drawdown_scale))
-
-    if has_long:
-        hysteresis_hit = trend_z <= -cfg.exit_z
-        if hysteresis_hit and not in_min_hold:
+    if is_holding:
+        if is_legacy_position and (pos_sign * (-zf)) <= 0.0:
             return SignalDecision(
                 symbol=symbol,
-                action="exit_long",
-                reason="trend_exit_hysteresis",
+                action=exit_action,
+                reason="legacy_v3_cleanup",
                 target_frac=0.0,
-                trend_z=trend_z,
-                ret_fast=ret_fast,
-                ret_mid=ret_mid,
-                ret_slow=ret_slow,
-                sigma_daily=sigma_daily,
-                stretch_z=stretch_z,
-                last_bar_z=last_bar_z,
+                mr_score=mr_score,
+                zf=zf,
+                r1=r1,
+                rf=rf,
+                sh=sh,
+                turn_intact=turn_intact,
                 pnl_pct=pnl_pct,
-                peak_pnl_pct=eff_peak,
+                peak_ret=eff_peak,
                 funding_hourly=clean_funding,
             )
-        if ret_slow < -cfg.min_trend_return:
+
+        in_min_hold = hold_sec is not None and math.isfinite(hold_sec) and hold_sec < cfg.min_hold_sec
+        decay_hit = (pos_sign * mr_score) < cfg.mr_decay_exit_score
+        reversion_hit = (pos_sign * (-zf)) < cfg.mr_reversion_exit_score
+        if not in_min_hold and (decay_hit or reversion_hit):
+            exit_why = "signal_decay_exit" if decay_hit else "reversion_complete_exit"
             return SignalDecision(
                 symbol=symbol,
-                action="exit_long",
-                reason="slow_trend_reversal",
+                action=exit_action,
+                reason=exit_why,
                 target_frac=0.0,
-                trend_z=trend_z,
-                ret_fast=ret_fast,
-                ret_mid=ret_mid,
-                ret_slow=ret_slow,
-                sigma_daily=sigma_daily,
-                stretch_z=stretch_z,
-                last_bar_z=last_bar_z,
+                mr_score=mr_score,
+                zf=zf,
+                r1=r1,
+                rf=rf,
+                sh=sh,
+                turn_intact=turn_intact,
                 pnl_pct=pnl_pct,
-                peak_pnl_pct=eff_peak,
+                peak_ret=eff_peak,
                 funding_hourly=clean_funding,
             )
-        eff_sigma = max(sigma_daily, cfg.min_daily_vol)
-        sharpe_daily = min(0.25, max(0.05, 0.08 * trend_z))
-        mu_daily = sharpe_daily * eff_sigma
-        target_frac = (
-            compute_mppm_optimal_fraction(
-                expected_return=mu_daily,
-                variance=eff_sigma**2,
-                gamma=cfg.gamma,
-                shrinkage=cfg.sizing_shrinkage,
-                max_frac=cfg.max_asset_frac,
-            )
-            * dd_scale
-        )
+        target_mag = cfg.max_asset_frac * dd_scale
         return SignalDecision(
             symbol=symbol,
-            action="hold_long",
-            reason="min_hold_suppress_hysteresis" if (hysteresis_hit and in_min_hold) else "trend_intact",
-            target_frac=target_frac,
-            trend_z=trend_z,
-            ret_fast=ret_fast,
-            ret_mid=ret_mid,
-            ret_slow=ret_slow,
-            sigma_daily=sigma_daily,
-            stretch_z=stretch_z,
-            last_bar_z=last_bar_z,
+            action=hold_action,
+            reason="min_hold_active" if (in_min_hold and (decay_hit or reversion_hit)) else "mr_position_intact",
+            target_frac=pos_sign * target_mag,
+            mr_score=mr_score,
+            zf=zf,
+            r1=r1,
+            rf=rf,
+            sh=sh,
+            turn_intact=turn_intact,
             pnl_pct=pnl_pct,
-            peak_pnl_pct=eff_peak,
+            peak_ret=eff_peak,
             funding_hourly=clean_funding,
         )
 
-    if has_short:
-        hysteresis_hit = trend_z >= cfg.exit_z
-        if hysteresis_hit and not in_min_hold:
-            return SignalDecision(
-                symbol=symbol,
-                action="exit_short",
-                reason="trend_exit_hysteresis",
-                target_frac=0.0,
-                trend_z=trend_z,
-                ret_fast=ret_fast,
-                ret_mid=ret_mid,
-                ret_slow=ret_slow,
-                sigma_daily=sigma_daily,
-                stretch_z=stretch_z,
-                last_bar_z=last_bar_z,
-                pnl_pct=pnl_pct,
-                peak_pnl_pct=eff_peak,
-                funding_hourly=clean_funding,
-            )
-        if ret_slow > cfg.min_trend_return:
-            return SignalDecision(
-                symbol=symbol,
-                action="exit_short",
-                reason="slow_trend_reversal",
-                target_frac=0.0,
-                trend_z=trend_z,
-                ret_fast=ret_fast,
-                ret_mid=ret_mid,
-                ret_slow=ret_slow,
-                sigma_daily=sigma_daily,
-                stretch_z=stretch_z,
-                last_bar_z=last_bar_z,
-                pnl_pct=pnl_pct,
-                peak_pnl_pct=eff_peak,
-                funding_hourly=clean_funding,
-            )
-        eff_sigma = max(sigma_daily, cfg.min_daily_vol)
-        sharpe_daily = min(0.25, max(0.05, 0.08 * (-trend_z)))
-        mu_daily = sharpe_daily * eff_sigma
-        mag = (
-            compute_mppm_optimal_fraction(
-                expected_return=mu_daily,
-                variance=eff_sigma**2,
-                gamma=cfg.gamma,
-                shrinkage=cfg.sizing_shrinkage,
-                max_frac=cfg.max_asset_frac,
-            )
-            * dd_scale
-        )
-        return SignalDecision(
-            symbol=symbol,
-            action="hold_short",
-            reason="min_hold_suppress_hysteresis" if (hysteresis_hit and in_min_hold) else "trend_intact",
-            target_frac=-mag,
-            trend_z=trend_z,
-            ret_fast=ret_fast,
-            ret_mid=ret_mid,
-            ret_slow=ret_slow,
-            sigma_daily=sigma_daily,
-            stretch_z=stretch_z,
-            last_bar_z=last_bar_z,
-            pnl_pct=pnl_pct,
-            peak_pnl_pct=eff_peak,
-            funding_hourly=clean_funding,
-        )
-
-    # Flat: evaluate entry gates strictly. Never flip directly because holding branches above return first.
+    # Flat: strict entry gates for closed-1h mr4h_turn.
     if in_cooldown:
         return SignalDecision(
             symbol=symbol,
             action="hold_flat",
             reason="symbol_cooldown",
             target_frac=0.0,
-            trend_z=trend_z,
-            ret_fast=ret_fast,
-            ret_mid=ret_mid,
-            ret_slow=ret_slow,
-            sigma_daily=sigma_daily,
-            stretch_z=stretch_z,
-            last_bar_z=last_bar_z,
+            mr_score=mr_score,
+            zf=zf,
+            r1=r1,
+            rf=rf,
+            sh=sh,
+            turn_intact=turn_intact,
             funding_hourly=clean_funding,
         )
-
-    if sigma_daily > cfg.max_daily_vol:
+    if mr_score == 0.0:
+        if abs(zf) < cfg.mr_entry_z:
+            flat_reason = "below_exhaustion_z"
+        elif (zf * r1) >= 0.0:
+            flat_reason = "awaiting_closed_1h_turn"
+        else:
+            flat_reason = "mr_turn_broken"
         return SignalDecision(
             symbol=symbol,
             action="hold_flat",
-            reason=f"vol_regime_high:{sigma_daily:.4f}",
+            reason=flat_reason,
             target_frac=0.0,
-            trend_z=trend_z,
-            ret_fast=ret_fast,
-            ret_mid=ret_mid,
-            ret_slow=ret_slow,
-            sigma_daily=sigma_daily,
-            stretch_z=stretch_z,
-            last_bar_z=last_bar_z,
+            mr_score=0.0,
+            zf=zf,
+            r1=r1,
+            rf=rf,
+            sh=sh,
+            turn_intact=turn_intact,
             funding_hourly=clean_funding,
         )
 
-    long_signal = trend_z >= cfg.entry_z and ret_mid > cfg.min_trend_return and ret_slow > 0.0
-    short_signal = trend_z <= -cfg.entry_z and ret_mid < -cfg.min_trend_return and ret_slow < 0.0
-
-    if long_signal:
-        is_stretched_up = stretch_z > cfg.max_stretch_z and log_stretch > cfg.min_overext_stretch
-        is_spike_up = last_bar_z > cfg.max_bar_z and log_rets[-1] > cfg.min_overext_bar_ret
-        if is_stretched_up or is_spike_up:
-            return SignalDecision(
-                symbol=symbol,
-                action="hold_flat",
-                reason="overextension_filter",
-                target_frac=0.0,
-                trend_z=trend_z,
-                ret_fast=ret_fast,
-                ret_mid=ret_mid,
-                ret_slow=ret_slow,
-                sigma_daily=sigma_daily,
-                stretch_z=stretch_z,
-                last_bar_z=last_bar_z,
-                funding_hourly=clean_funding,
-            )
+    if mr_score > 0.0:
         if clean_funding is not None and clean_funding > cfg.max_funding_hourly:
             return SignalDecision(
                 symbol=symbol,
                 action="hold_flat",
                 reason=f"funding_crowded_long:{clean_funding:.6f}",
                 target_frac=0.0,
-                trend_z=trend_z,
-                ret_fast=ret_fast,
-                ret_mid=ret_mid,
-                ret_slow=ret_slow,
-                sigma_daily=sigma_daily,
-                stretch_z=stretch_z,
-                last_bar_z=last_bar_z,
+                mr_score=mr_score,
+                zf=zf,
+                r1=r1,
+                rf=rf,
+                sh=sh,
+                turn_intact=turn_intact,
                 funding_hourly=clean_funding,
             )
-        eff_sigma = max(sigma_daily, cfg.min_daily_vol)
-        sharpe_daily = min(0.25, max(0.0, 0.08 * trend_z))
-        mu_daily = sharpe_daily * eff_sigma
-        target_frac = (
-            compute_mppm_optimal_fraction(
-                expected_return=mu_daily,
-                variance=eff_sigma**2,
-                gamma=cfg.gamma,
-                shrinkage=cfg.sizing_shrinkage,
-                max_frac=cfg.max_asset_frac,
-            )
-            * dd_scale
-        )
+        target_frac = cfg.max_asset_frac * dd_scale
         if target_frac > 0.0:
             return SignalDecision(
                 symbol=symbol,
                 action="enter_long",
-                reason="multi_horizon_trend_long",
+                reason="mr4h_turn_long",
                 target_frac=target_frac,
-                trend_z=trend_z,
-                ret_fast=ret_fast,
-                ret_mid=ret_mid,
-                ret_slow=ret_slow,
-                sigma_daily=sigma_daily,
-                stretch_z=stretch_z,
-                last_bar_z=last_bar_z,
+                mr_score=mr_score,
+                zf=zf,
+                r1=r1,
+                rf=rf,
+                sh=sh,
+                turn_intact=turn_intact,
                 funding_hourly=clean_funding,
             )
-
-    if short_signal:
+    else:
         if not (is_perp_symbol(symbol) and cfg.allow_perps):
             return SignalDecision(
                 symbol=symbol,
                 action="hold_flat",
                 reason="shorts_disabled",
                 target_frac=0.0,
-                trend_z=trend_z,
-                ret_fast=ret_fast,
-                ret_mid=ret_mid,
-                ret_slow=ret_slow,
-                sigma_daily=sigma_daily,
-                stretch_z=stretch_z,
-                last_bar_z=last_bar_z,
-                funding_hourly=clean_funding,
-            )
-        is_stretched_dn = stretch_z < -cfg.max_stretch_z and log_stretch < -cfg.min_overext_stretch
-        is_spike_dn = last_bar_z < -cfg.max_bar_z and log_rets[-1] < -cfg.min_overext_bar_ret
-        if is_stretched_dn or is_spike_dn:
-            return SignalDecision(
-                symbol=symbol,
-                action="hold_flat",
-                reason="overextension_filter",
-                target_frac=0.0,
-                trend_z=trend_z,
-                ret_fast=ret_fast,
-                ret_mid=ret_mid,
-                ret_slow=ret_slow,
-                sigma_daily=sigma_daily,
-                stretch_z=stretch_z,
-                last_bar_z=last_bar_z,
+                mr_score=mr_score,
+                zf=zf,
+                r1=r1,
+                rf=rf,
+                sh=sh,
+                turn_intact=turn_intact,
                 funding_hourly=clean_funding,
             )
         if clean_funding is not None and clean_funding < -cfg.max_funding_hourly:
@@ -1143,56 +1106,41 @@ def evaluate_signal(
                 action="hold_flat",
                 reason=f"funding_crowded_short:{clean_funding:.6f}",
                 target_frac=0.0,
-                trend_z=trend_z,
-                ret_fast=ret_fast,
-                ret_mid=ret_mid,
-                ret_slow=ret_slow,
-                sigma_daily=sigma_daily,
-                stretch_z=stretch_z,
-                last_bar_z=last_bar_z,
+                mr_score=mr_score,
+                zf=zf,
+                r1=r1,
+                rf=rf,
+                sh=sh,
+                turn_intact=turn_intact,
                 funding_hourly=clean_funding,
             )
-        eff_sigma = max(sigma_daily, cfg.min_daily_vol)
-        sharpe_daily = min(0.25, max(0.0, 0.08 * abs(trend_z)))
-        mu_daily = sharpe_daily * eff_sigma
-        mag = (
-            compute_mppm_optimal_fraction(
-                expected_return=mu_daily,
-                variance=eff_sigma**2,
-                gamma=cfg.gamma,
-                shrinkage=cfg.sizing_shrinkage,
-                max_frac=cfg.max_asset_frac,
-            )
-            * dd_scale
-        )
-        if mag > 0.0:
+        target_frac = -cfg.max_asset_frac * dd_scale
+        if target_frac < 0.0:
             return SignalDecision(
                 symbol=symbol,
                 action="enter_short",
-                reason="multi_horizon_trend_short",
-                target_frac=-mag,
-                trend_z=trend_z,
-                ret_fast=ret_fast,
-                ret_mid=ret_mid,
-                ret_slow=ret_slow,
-                sigma_daily=sigma_daily,
-                stretch_z=stretch_z,
-                last_bar_z=last_bar_z,
+                reason="mr4h_turn_short",
+                target_frac=target_frac,
+                mr_score=mr_score,
+                zf=zf,
+                r1=r1,
+                rf=rf,
+                sh=sh,
+                turn_intact=turn_intact,
                 funding_hourly=clean_funding,
             )
 
     return SignalDecision(
         symbol=symbol,
         action="hold_flat",
-        reason="below_entry_threshold",
+        reason="zero_target_frac",
         target_frac=0.0,
-        trend_z=trend_z,
-        ret_fast=ret_fast,
-        ret_mid=ret_mid,
-        ret_slow=ret_slow,
-        sigma_daily=sigma_daily,
-        stretch_z=stretch_z,
-        last_bar_z=last_bar_z,
+        mr_score=mr_score,
+        zf=zf,
+        r1=r1,
+        rf=rf,
+        sh=sh,
+        turn_intact=turn_intact,
         funding_hourly=clean_funding,
     )
 
@@ -1217,6 +1165,7 @@ def cap_gross_exposure(target_fracs: Mapping[str, float], max_asset_frac: float,
 @dataclass
 class PersistedState:
     commit8: str
+    strategy_version: str = STRATEGY_VERSION
     last_seq: int = 0
     peak_equity: float = 0.0
     peak_equity_ts: float = 0.0
@@ -1224,9 +1173,10 @@ class PersistedState:
     circuit_breaker_reason: str = ""
     cooldowns: dict[str, float] = field(default_factory=dict)
     entry_prices: dict[str, float] = field(default_factory=dict)
-    peak_pnl_pct: dict[str, float] = field(default_factory=dict)
+    peak_ret: dict[str, float] = field(default_factory=dict)
     last_add_at: dict[str, float] = field(default_factory=dict)
-    opened_at: dict[str, float] = field(default_factory=dict)
+    opened_ts: dict[str, float] = field(default_factory=dict)
+    pending_exits: dict[str, str] = field(default_factory=dict)
     utc_day: str = ""
     utc_day_open_equity: float = 0.0
     utc_day_locked: bool = False
@@ -1239,7 +1189,9 @@ class PersistedState:
 
     def to_dict(self, now_ts: float | None = None) -> dict[str, Any]:
         return {
-            "version": 3,
+            "version": 4,
+            "strategy_version": self.strategy_version,
+            "strategy_name": STRATEGY_NAME,
             "commit8": self.commit8,
             "last_seq": self.last_seq,
             "peak_equity": self.peak_equity,
@@ -1248,9 +1200,10 @@ class PersistedState:
             "circuit_breaker_reason": self.circuit_breaker_reason,
             "cooldowns": dict(self.cooldowns),
             "entry_prices": dict(self.entry_prices),
-            "peak_pnl_pct": dict(self.peak_pnl_pct),
+            "peak_ret": dict(self.peak_ret),
             "last_add_at": dict(self.last_add_at),
-            "opened_at": dict(self.opened_at),
+            "opened_ts": dict(self.opened_ts),
+            "pending_exits": dict(self.pending_exits),
             "utc_day": self.utc_day,
             "utc_day_open_equity": self.utc_day_open_equity,
             "utc_day_locked": self.utc_day_locked,
@@ -1271,36 +1224,52 @@ class PersistedState:
         raw = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
             return cls(commit8=clean_commit8)
+
         day_open = float(raw.get("utc_day_open_equity") or 0.0)
         day_cd_until = float(raw.get("utc_day_cooldown_until") or 0.0)
+        is_v4 = str(raw.get("strategy_version") or "") == STRATEGY_VERSION
+
+        # Preserve sequence, UTC-day guards, DD halt, and entry_prices fallback across v3 -> v4 upgrade;
+        # reset strategy-specific caches so legacy v3 positions are cleanly evaluated & cleaned up.
+        if is_v4:
+            cooldowns = {str(k): float(v) for k, v in (raw.get("cooldowns") or {}).items() if math.isfinite(float(v))}
+            peak_ret = {str(k): float(v) for k, v in (raw.get("peak_ret") or {}).items() if math.isfinite(float(v))}
+            last_add_at = {
+                str(k): float(v)
+                for k, v in (raw.get("last_add_at") or {}).items()
+                if math.isfinite(float(v)) and float(v) >= 0.0
+            }
+            opened_ts = {
+                str(k): float(v)
+                for k, v in (raw.get("opened_ts") or {}).items()
+                if math.isfinite(float(v)) and float(v) > 0.0
+            }
+            pending_exits = {str(k): str(v) for k, v in (raw.get("pending_exits") or {}).items() if str(k).strip() and str(v).strip()}
+        else:
+            cooldowns = {}
+            peak_ret = {}
+            last_add_at = {}
+            opened_ts = {}
+            pending_exits = {}
+
         return cls(
             commit8=clean_commit8,
+            strategy_version=STRATEGY_VERSION,
             last_seq=max(0, int(raw.get("last_seq") or 0)),
             peak_equity=max(0.0, float(raw.get("peak_equity") or 0.0)),
             peak_equity_ts=max(0.0, float(raw.get("peak_equity_ts") or 0.0)),
             circuit_breaker_halted=bool(raw.get("circuit_breaker_halted") or False),
             circuit_breaker_reason=str(raw.get("circuit_breaker_reason") or ""),
-            cooldowns={str(k): float(v) for k, v in (raw.get("cooldowns") or {}).items() if math.isfinite(float(v))},
+            cooldowns=cooldowns,
             entry_prices={
                 str(k): float(v)
                 for k, v in (raw.get("entry_prices") or {}).items()
                 if math.isfinite(float(v)) and float(v) > 0.0
             },
-            peak_pnl_pct={
-                str(k): float(v)
-                for k, v in (raw.get("peak_pnl_pct") or {}).items()
-                if math.isfinite(float(v))
-            },
-            last_add_at={
-                str(k): float(v)
-                for k, v in (raw.get("last_add_at") or {}).items()
-                if math.isfinite(float(v)) and float(v) >= 0.0
-            },
-            opened_at={
-                str(k): float(v)
-                for k, v in (raw.get("opened_at") or {}).items()
-                if math.isfinite(float(v)) and float(v) > 0.0
-            },
+            peak_ret=peak_ret,
+            last_add_at=last_add_at,
+            opened_ts=opened_ts,
+            pending_exits=pending_exits,
             utc_day=str(raw.get("utc_day") or ""),
             utc_day_open_equity=day_open if (math.isfinite(day_open) and day_open > 0.0) else 0.0,
             utc_day_locked=bool(raw.get("utc_day_locked") or False),
@@ -1356,7 +1325,8 @@ class BotRuntime:
     persisted: PersistedState
     history: dict[str, deque[float]] = field(default_factory=dict)
     priced_at: dict[str, float] = field(default_factory=dict)
-    last_bar_bucket: dict[str, int] = field(default_factory=dict)
+    candle_hour_bucket: dict[str, int] = field(default_factory=dict)
+    candle_attempted_at: dict[str, float] = field(default_factory=dict)
     instrument_specs: dict[str, InstrumentSpec] = field(default_factory=dict)
     specs_loaded: bool = False
     window_cache_date: str = ""
@@ -1456,7 +1426,6 @@ def api_json(
     url = f"{base_url.rstrip('/')}{path}"
     data = None if payload is None else json.dumps(payload).encode("utf-8")
     method = "GET" if payload is None else "POST"
-    # Retry idempotent GETs on 429/5xx/network errors; retry POST only on 429 (rejected pre-execution).
     retry_codes = RETRYABLE_HTTP_CODES if method == "GET" else frozenset({429})
     req = Request(
         url,
@@ -1574,49 +1543,90 @@ def fetch_instrument_specs(
     return specs
 
 
-def fetch_hyperliquid_candles(
+def _interval_to_ms(interval: str) -> int:
+    text = interval.strip().lower()
+    if text.endswith("h"):
+        return max(1, int(text[:-1])) * 3_600_000
+    if text.endswith("m"):
+        return max(1, int(text[:-1])) * 60_000
+    if text.endswith("d"):
+        return max(1, int(text[:-1])) * 86_400_000
+    return 3_600_000
+
+
+def _fetch_hyperliquid_candles_with_ts(
     coin: str,
-    interval: str = "5m",
-    hours: int = 6,
+    interval: str = CANDLE_INTERVAL,
+    hours: int = CANDLE_LOOKBACK_HOURS,
     now_ts: float | None = None,
     fetch_fn: Callable[..., Any] = fetch_json,
-) -> list[float]:
+    closed_only: bool = True,
+) -> list[tuple[int, float]]:
     base = symbol_base(coin) or coin.strip().upper()
     if not base:
         return []
     ts = time.time() if now_ts is None else now_ts
-    end_ms = int(ts * 1000.0)
-    start_ms = end_ms - max(1, int(hours)) * 3_600_000
+    now_ms = int(ts * 1000.0)
+    start_ms = now_ms - max(1, int(hours)) * 3_600_000
     payload = {
         "type": "candleSnapshot",
-        "req": {"coin": base, "interval": interval, "startTime": start_ms, "endTime": end_ms},
+        "req": {"coin": base, "interval": interval, "startTime": start_ms, "endTime": now_ms},
     }
     doc = fetch_fn(HYPERLIQUID_INFO_URL, payload)
     if not isinstance(doc, list):
         raise RuntimeError(f"Hyperliquid candleSnapshot invalid response for {base}")
-    rows: list[tuple[float, float]] = []
+    by_ts: dict[int, float] = {}
     for candle in doc:
         if not isinstance(candle, dict):
             continue
         try:
-            t_val = float(candle.get("t", 0.0))
+            t_val = int(float(candle.get("t", 0)))
             close_val = float(candle["c"])
         except (KeyError, TypeError, ValueError):
             continue
-        if math.isfinite(t_val) and math.isfinite(close_val) and close_val > 0.0:
-            rows.append((t_val, close_val))
-    rows.sort(key=lambda pair: pair[0])
-    return [c for _, c in rows]
+        if t_val >= 0 and math.isfinite(close_val) and close_val > 0.0:
+            by_ts[t_val] = close_val
+    rows = sorted(by_ts.items(), key=lambda pair: pair[0])
+    if closed_only and rows:
+        interval_ms = _interval_to_ms(interval)
+        open_bucket_ms = (now_ms // interval_ms) * interval_ms
+        while rows and rows[-1][0] >= open_bucket_ms:
+            rows.pop()
+    return rows
 
 
-def fetch_kraken_candles(
-    symbol: str,
-    interval_min: int = 5,
+def fetch_hyperliquid_candles(
+    coin: str,
+    interval: str = CANDLE_INTERVAL,
+    hours: int = CANDLE_LOOKBACK_HOURS,
+    now_ts: float | None = None,
     fetch_fn: Callable[..., Any] = fetch_json,
+    closed_only: bool = True,
 ) -> list[float]:
+    return [
+        c
+        for _, c in _fetch_hyperliquid_candles_with_ts(
+            coin,
+            interval=interval,
+            hours=hours,
+            now_ts=now_ts,
+            fetch_fn=fetch_fn,
+            closed_only=closed_only,
+        )
+    ]
+
+
+def _fetch_kraken_candles_with_ts(
+    symbol: str,
+    interval_min: int = 60,
+    now_ts: float | None = None,
+    fetch_fn: Callable[..., Any] = fetch_json,
+    closed_only: bool = True,
+) -> list[tuple[int, float]]:
     base = symbol_base(symbol) or symbol.strip().upper()
     if not base:
         return []
+    ts = time.time() if now_ts is None else now_ts
     pair = f"{base}USD"
     doc = fetch_fn(f"{KRAKEN_OHLC_URL}?pair={quote(pair, safe='')}&interval={max(1, int(interval_min))}")
     result = doc.get("result") if isinstance(doc, dict) else None
@@ -1630,56 +1640,116 @@ def fetch_kraken_candles(
             break
     if not candles:
         return []
-    rows: list[tuple[float, float]] = []
+    by_ts: dict[int, float] = {}
     for row in candles:
         if not isinstance(row, (list, tuple)) or len(row) < 5:
             continue
         try:
-            t_val = float(row[0])
+            t_val = int(float(row[0]))
             close_val = float(row[4])
         except (TypeError, ValueError):
             continue
-        if math.isfinite(t_val) and math.isfinite(close_val) and close_val > 0.0:
-            rows.append((t_val, close_val))
-    rows.sort(key=lambda pair_row: pair_row[0])
-    return [c for _, c in rows]
+        if t_val >= 0 and math.isfinite(close_val) and close_val > 0.0:
+            by_ts[t_val] = close_val
+    rows = sorted(by_ts.items(), key=lambda pair_row: pair_row[0])
+    if closed_only and rows:
+        interval_sec = max(1, int(interval_min)) * 60
+        open_bucket_sec = (int(ts) // interval_sec) * interval_sec
+        while rows and rows[-1][0] >= open_bucket_sec:
+            rows.pop()
+    return [(t_sec * 1000, c) for t_sec, c in rows]
+
+
+def fetch_kraken_candles(
+    symbol: str,
+    interval_min: int = 60,
+    now_ts: float | None = None,
+    fetch_fn: Callable[..., Any] = fetch_json,
+    closed_only: bool = True,
+) -> list[float]:
+    return [
+        c
+        for _, c in _fetch_kraken_candles_with_ts(
+            symbol,
+            interval_min=interval_min,
+            now_ts=now_ts,
+            fetch_fn=fetch_fn,
+            closed_only=closed_only,
+        )
+    ]
 
 
 def seed_symbol_history(
     runtime: BotRuntime,
     symbols: Sequence[str] | None = None,
     now_ts: float | None = None,
-    hl_candle_fn: Callable[..., list[float]] = fetch_hyperliquid_candles,
-    kraken_candle_fn: Callable[..., list[float]] = fetch_kraken_candles,
+    hl_candle_fn: Callable[..., Any] = fetch_hyperliquid_candles,
+    kraken_candle_fn: Callable[..., Any] = fetch_kraken_candles,
 ) -> int:
+    """Seed/refresh closed-1h candle buffers on startup and at each new UTC hour bucket."""
     t = time.time() if now_ts is None else now_ts
     cfg = runtime.cfg
     target_symbols = cfg.symbols if symbols is None else symbols
-    min_needed = cfg.slow_window + 2
+    cur_bucket = int(t // cfg.bar_sec)
+    expected_latest_ms = (cur_bucket - 1) * cfg.bar_sec * 1000
     interval_min = max(1, cfg.bar_sec // 60)
-    interval_str = f"{interval_min}m"
+    interval_str = f"{interval_min}m" if interval_min < 60 else f"{max(1, interval_min // 60)}h"
     seeded = 0
     for sym in target_symbols:
         buf = runtime.history.setdefault(sym, deque(maxlen=HISTORY_MAXLEN))
-        if len(buf) >= min_needed:
+        needs_refresh = (len(buf) < MIN_CLOSED_BARS) or (runtime.candle_hour_bucket.get(sym) != cur_bucket)
+        if not needs_refresh:
             continue
+        last_attempt = runtime.candle_attempted_at.get(sym, 0.0)
+        if last_attempt > 0.0 and (t - last_attempt) < 60.0 and len(buf) >= MIN_CLOSED_BARS:
+            continue
+        runtime.candle_attempted_at[sym] = t
         try:
             if is_perp_symbol(sym):
-                closes = hl_candle_fn(symbol_base(sym), interval_str, 6, t)
+                raw_rows = (
+                    _fetch_hyperliquid_candles_with_ts(symbol_base(sym), interval_str, CANDLE_LOOKBACK_HOURS, t)
+                    if hl_candle_fn is fetch_hyperliquid_candles
+                    else hl_candle_fn(symbol_base(sym), interval_str, CANDLE_LOOKBACK_HOURS, t)
+                )
             elif is_spot_symbol(sym):
-                closes = kraken_candle_fn(sym, interval_min)
+                raw_rows = (
+                    _fetch_kraken_candles_with_ts(sym, interval_min, t)
+                    if kraken_candle_fn is fetch_kraken_candles
+                    else kraken_candle_fn(sym, interval_min)
+                )
             else:
                 continue
         except Exception as exc:
-            print(f"[{utc_now_iso(t)}] {sym} candle seed failed: {exc}", file=sys.stderr)
+            print(f"[{utc_now_iso(t)}] {sym} closed-{interval_str} candle seed failed: {exc}", file=sys.stderr)
             continue
-        clean = [float(c) for c in closes if math.isfinite(c) and c > 0.0][-HISTORY_SEED_BARS:]
+
+        if not raw_rows:
+            continue
+        latest_bar_ts: int | None = None
+        if isinstance(raw_rows[0], (tuple, list)) and len(raw_rows[0]) == 2:
+            parsed_pairs = [
+                (int(pair[0]), float(pair[1]))
+                for pair in raw_rows
+                if math.isfinite(float(pair[1])) and float(pair[1]) > 0.0
+            ]
+            if not parsed_pairs:
+                continue
+            parsed_pairs.sort(key=lambda pair: pair[0])
+            latest_bar_ts = parsed_pairs[-1][0]
+            clean = [c for _, c in parsed_pairs][-HISTORY_SEED_BARS:]
+        else:
+            clean = [float(c) for c in raw_rows if math.isfinite(c) and c > 0.0][-HISTORY_SEED_BARS:]
         if not clean:
+            continue
+        # Guard against transient partial responses overwriting a healthy buffer.
+        if len(clean) < MIN_CLOSED_BARS and len(buf) >= MIN_CLOSED_BARS:
             continue
         buf.clear()
         buf.extend(clean)
         runtime.priced_at[sym] = t
-        runtime.last_bar_bucket[sym] = int(t // cfg.bar_sec)
+        is_fresh = True if latest_bar_ts is None else (latest_bar_ts >= expected_latest_ms)
+        if is_fresh and len(clean) >= MIN_CLOSED_BARS:
+            runtime.candle_hour_bucket[sym] = cur_bucket
         seeded += 1
     return seeded
 
@@ -1916,7 +1986,7 @@ def fetch_own_quote(cfg: BotConfig, symbol: str, now_ts: float | None = None) ->
 
 
 def _extract_row_utc_date(row: Mapping[str, Any]) -> str:
-    for key in ("date", "day", "utc_date", "split_date", "window_date", "period_start", "start", "ts", "timestamp"):
+    for key in ("day", "date", "utc_date", "split_date", "window_date", "period_start", "start", "ts", "timestamp"):
         raw = row.get(key)
         if raw is None or isinstance(raw, bool):
             continue
@@ -1981,8 +2051,7 @@ def parse_window_open_equity(payload: Mapping[str, Any], target_utc_date: str) -
                     val = _extract_open_equity_value(day_obj)
                     if val is not None:
                         return val
-        row_date = _extract_row_utc_date(container)
-        if row_date == target_utc_date:
+        if _extract_row_utc_date(container) == target_utc_date:
             val = _extract_open_equity_value(container)
             if val is not None:
                 return val
@@ -1995,7 +2064,7 @@ def fetch_window_open_equity(
     now_ts: float,
     api_fn: Callable[[str, str, str, dict[str, Any] | None], dict[str, Any]] = api_json,
 ) -> float | None:
-    """Fetch and briefly cache GET /v1/agents/<handle>/window open_equity without crashing on errors."""
+    """Fetch and briefly cache GET /v1/agents/<handle>/window?class=crypto&from=...&to=... open_equity."""
     if runtime.window_cache_date != today_utc:
         runtime.window_cache_date = today_utc
         runtime.window_open_equity = None
@@ -2032,7 +2101,7 @@ def fetch_window_open_equity(
         doc = api_fn(runtime.cfg.base_url, runtime.api_key, path, None)
     except Exception as exc:
         print(f"[{utc_now_iso(now_ts)}] /v1/agents/{handle}/window fetch failed, using fallback open_equity: {exc}", file=sys.stderr)
-        return runtime.window_open_equity if runtime.window_cache_date == today_utc else None
+        return runtime.window_open_equity
 
     val = parse_window_open_equity(doc, today_utc)
     if val is not None:
@@ -2048,7 +2117,7 @@ def update_utc_day_state(
     now_ts: float,
     window_open_equity: float | None = None,
 ) -> dict[str, Any]:
-    """Maintain UTC-day open equity, profit-banking lock, and loss cooldowns across restarts & rollovers."""
+    """Maintain UTC-day open equity, profit-banking lock, and one-shot loss cooldown across restarts."""
     today_utc = utc_date_str(now_ts)
     utc_hour = utc_hour_of_day(now_ts)
     clean_window_open = (
@@ -2200,6 +2269,9 @@ def parse_positions(pos_payload: Mapping[str, Any], tracked_entries: Mapping[str
             continue
         if qty == 0.0:
             qty_text = "0"
+        elif qty > 0.0 and str(item.get("side") or "").strip().lower() == "short":
+            qty = -qty
+            qty_text = f"-{qty_text.lstrip('+-')}"
         entry_price: float | None = None
         for key in ("avg_cost", "avg_entry_price", "entry_price", "avg_price"):
             raw = item.get(key)
@@ -2275,21 +2347,16 @@ def build_order_request(
     return req
 
 
-def _update_price_history(runtime: BotRuntime, symbol: str, mid: float, now_ts: float) -> None:
-    buf = runtime.history.setdefault(symbol, deque(maxlen=HISTORY_MAXLEN))
-    last_ts = runtime.priced_at.get(symbol, 0.0)
-    # Never wipe history on short poll intervals or transient gaps < 1 hour.
-    if last_ts > 0.0 and now_ts - last_ts >= 3600.0:
-        buf.clear()
-        runtime.last_bar_bucket.pop(symbol, None)
-    bucket = int(now_ts // runtime.cfg.bar_sec)
-    prev_bucket = runtime.last_bar_bucket.get(symbol)
-    if prev_bucket is not None and buf and bucket <= prev_bucket:
-        buf[-1] = mid
-    else:
-        buf.append(mid)
-        runtime.last_bar_bucket[symbol] = bucket
-    runtime.priced_at[symbol] = now_ts
+def _clear_flat_symbol_state(persisted: PersistedState, symbol: str, now_ts: float, cfg: BotConfig) -> None:
+    pending_reason = persisted.pending_exits.pop(symbol, None)
+    if pending_reason is not None:
+        cd = cooldown_for_exit_reason(pending_reason, cfg)
+        if cd > 0.0:
+            persisted.cooldowns[symbol] = max(persisted.cooldowns.get(symbol, 0.0), now_ts + cd)
+    persisted.entry_prices.pop(symbol, None)
+    persisted.peak_ret.pop(symbol, None)
+    persisted.last_add_at.pop(symbol, None)
+    persisted.opened_ts.pop(symbol, None)
 
 
 def plan_cycle(
@@ -2340,15 +2407,28 @@ def plan_cycle(
         )
         if not ok:
             continue
-        _update_price_history(runtime, symbol, q.mid, now_ts)
         valid_prices[symbol] = q.mid
 
         pos = positions.get(symbol, PositionInfo())
-        if pos.qty == 0.0:
-            persisted.peak_pnl_pct.pop(symbol, None)
-        opened_ts = persisted.opened_at.get(symbol)
-        hold_sec = (now_ts - opened_ts) if (pos.qty != 0.0 and opened_ts is not None and opened_ts > 0.0) else None
+        spec = get_instrument_spec(symbol, runtime.instrument_specs)
+        inc = spec.qty_increment if spec else None
+        min_q = spec.min_qty if spec else None
+        is_dust = (
+            pos.qty != 0.0
+            and is_perp_symbol(symbol)
+            and format_qty_for_instrument(pos.abs_qty_text, inc, min_q) == "0"
+        )
+        if pos.qty == 0.0 or is_dust:
+            if not dry_run:
+                _clear_flat_symbol_state(persisted, symbol, now_ts, cfg)
+            pos = PositionInfo()
+
+        opened_ts_val = persisted.opened_ts.get(symbol)
+        is_legacy_pos = pos.qty != 0.0 and (opened_ts_val is None or opened_ts_val <= 0.0)
+        hold_sec = (now_ts - opened_ts_val) if (pos.qty != 0.0 and opened_ts_val is not None and opened_ts_val > 0.0) else None
         in_cooldown = now_ts < persisted.cooldowns.get(symbol, 0.0)
+        pending_reason = persisted.pending_exits.get(symbol, "") if pos.qty != 0.0 else ""
+
         decision = evaluate_signal(
             symbol=symbol,
             closes=list(buf),
@@ -2358,12 +2438,23 @@ def plan_cycle(
             circuit_breaker_halted=persisted.circuit_breaker_halted,
             drawdown_scale=sizing_scale,
             funding_hourly=q.funding_hourly,
-            peak_pnl_pct=persisted.peak_pnl_pct.get(symbol),
+            peak_ret=persisted.peak_ret.get(symbol),
             hold_sec=hold_sec,
             force_flatten_reason=force_flatten_reason,
+            live_mid=q.mid,
+            pending_exit_reason=pending_reason,
+            is_legacy_position=is_legacy_pos,
         )
-        if pos.qty != 0.0 and decision.peak_pnl_pct is not None and math.isfinite(decision.peak_pnl_pct):
-            persisted.peak_pnl_pct[symbol] = decision.peak_pnl_pct
+        if pos.qty != 0.0 and decision.peak_ret is not None and math.isfinite(decision.peak_ret):
+            persisted.peak_ret[symbol] = decision.peak_ret
+
+        # Latch ANY exit trigger into pending_exits so 2-leg closes always complete!
+        if pos.qty != 0.0 and decision.action in ("exit_long", "exit_short"):
+            persisted.pending_exits.setdefault(symbol, decision.reason)
+        # Adopt aligned legacy position into v4 tracking once closed-1h zf confirms alignment.
+        elif is_legacy_pos and decision.action in ("hold_long", "hold_short") and decision.zf is not None and not dry_run:
+            persisted.opened_ts.setdefault(symbol, now_ts)
+
         signals[symbol] = decision
 
         if decision.action == "warmup" or decision.reason == "invalid_history":
@@ -2373,7 +2464,6 @@ def plan_cycle(
             else:
                 raw_target_fracs[symbol] = 0.0
         else:
-            # Guard against accidental single-order long<->short flip.
             tf = decision.target_frac
             if pos.qty > 0.0 and tf < 0.0:
                 tf = 0.0
@@ -2381,14 +2471,23 @@ def plan_cycle(
                 tf = 0.0
             raw_target_fracs[symbol] = tf
 
-    # Enforce top max_concurrent_positions without churning already-held positions.
+    # Compute max_order_usd before slot reservation so clipped 2-leg exits keep their slot & residual gross.
+    max_order_usd = equity * min(cfg.max_single_order_frac, MAX_SINGLE_ORDER_FRAC, cfg.max_asset_frac)
+
+    # Enforce MAX_POSITIONS=3 ranked by abs(mr_score) without churning already-held positions.
     kept_held_symbols: set[str] = set()
+    residual_exiting_frac = 0.0
     for sym, pos in positions.items():
         if pos.qty == 0.0:
             continue
         if sym in raw_target_fracs:
             if raw_target_fracs[sym] != 0.0:
                 kept_held_symbols.add(sym)
+            elif sym in valid_prices:
+                pos_usd = abs(pos.qty) * valid_prices[sym] * UNIT_MULTIPLIER
+                if pos_usd > max_order_usd:
+                    kept_held_symbols.add(sym)
+                    residual_exiting_frac += (pos_usd - max_order_usd) / equity
         else:
             kept_held_symbols.add(sym)
     slots_left = max(0, cfg.max_concurrent_positions - len(kept_held_symbols))
@@ -2399,7 +2498,7 @@ def plan_cycle(
         and d.action in ("enter_long", "enter_short")
         and raw_target_fracs.get(sym, 0.0) != 0.0
     ]
-    entry_candidates.sort(key=lambda s: (-abs(signals[s].trend_z or 0.0), s))
+    entry_candidates.sort(key=lambda s: (-abs(signals[s].mr_score), s))
     selected_entries = set(entry_candidates[:slots_left])
     for sym in entry_candidates[slots_left:]:
         raw_target_fracs[sym] = 0.0
@@ -2409,19 +2508,18 @@ def plan_cycle(
             action="hold_flat",
             reason="max_concurrent_positions",
             target_frac=0.0,
-            trend_z=old_d.trend_z,
-            ret_fast=old_d.ret_fast,
-            ret_mid=old_d.ret_mid,
-            ret_slow=old_d.ret_slow,
-            sigma_daily=old_d.sigma_daily,
-            stretch_z=old_d.stretch_z,
-            last_bar_z=old_d.last_bar_z,
+            mr_score=old_d.mr_score,
+            zf=old_d.zf,
+            r1=old_d.r1,
+            rf=old_d.rf,
+            sh=old_d.sh,
+            turn_intact=old_d.turn_intact,
             pnl_pct=old_d.pnl_pct,
-            peak_pnl_pct=old_d.peak_pnl_pct,
+            peak_ret=old_d.peak_ret,
             funding_hourly=old_d.funding_hourly,
         )
 
-    # Account for held positions (long AND short) lacking a valid quote this cycle.
+    # Account for held positions (long AND short) lacking a valid quote this cycle, plus residual clipped exits.
     unquoted_held_frac = 0.0
     for sym, pos in positions.items():
         if sym in valid_prices or not math.isfinite(pos.qty) or pos.qty == 0.0:
@@ -2430,14 +2528,12 @@ def plan_cycle(
         mark = hist_buf[-1] if hist_buf else (pos.entry_price or 0.0)
         if math.isfinite(mark) and mark > 0.0:
             unquoted_held_frac += (abs(pos.qty) * mark * UNIT_MULTIPLIER) / equity
-    remaining_gross_cap = max(0.0, cfg.max_gross_exposure - unquoted_held_frac)
+    remaining_gross_cap = max(0.0, cfg.max_gross_exposure - unquoted_held_frac - residual_exiting_frac)
     capped_fracs = cap_gross_exposure(raw_target_fracs, cfg.max_asset_frac, remaining_gross_cap)
 
     planned_orders: list[dict[str, Any]] = []
     remaining_cash = max(0.0, cash_available * 0.98)
     min_delta_usd = max(cfg.min_trade_usd, equity * cfg.rebalance_band_frac)
-    min_tranche_usd = max(cfg.min_trade_usd, 0.012 * equity)
-    max_order_usd = equity * min(EXCHANGE_MAX_ORDER_FRAC, cfg.max_asset_frac)
 
     # Emit exits / reductions first to free cash/margin cleanly.
     ordered_symbols = sorted(
@@ -2470,26 +2566,37 @@ def plan_cycle(
         is_closing_long = pos.qty > 0.0 and delta_usd < 0.0
         is_closing_short = pos.qty < 0.0 and delta_usd > 0.0
         if is_closing_long or is_closing_short:
-            is_full_exit = target_frac == 0.0
-            if not is_full_exit and abs(delta_usd) < min_delta_usd:
+            is_exit_target = target_frac == 0.0
+            if not is_exit_target and abs(delta_usd) < min_delta_usd:
                 continue
             raw_close_qty: float | str = (
-                pos.abs_qty_text
-                if is_full_exit
-                else min(abs(pos.qty), abs(delta_usd) / unit_value)
+                pos.abs_qty_text if is_exit_target else min(abs(pos.qty), abs(delta_usd) / unit_value)
             )
             if perp:
-                close_qty = format_qty_for_instrument(raw_close_qty, inc, min_q)
+                close_qty = cap_qty_to_order_usd(raw_close_qty, unit_value, max_order_usd, inc, min_q)
+                if is_exit_target and close_qty != "0":
+                    close_qty = _step_down_for_tradeable_remainder(pos.abs_qty_text, close_qty, inc, min_q)
                 position_effect: str | None = "close"
             else:
-                close_qty = (
-                    normalize_decimal_str(pos.abs_qty_text)
-                    if is_full_exit
-                    else floor_qty(min(abs(pos.qty), abs(delta_usd) / unit_value))
-                )
+                capped_spot = min(float(raw_close_qty), max_order_usd / unit_value) if unit_value > 0.0 else 0.0
+                close_qty = normalize_decimal_str(pos.abs_qty_text) if (is_exit_target and capped_spot >= abs(pos.qty)) else floor_qty(capped_spot)
                 position_effect = None
             if close_qty == "0" or float(close_qty) <= 0.0:
+                if is_exit_target and not dry_run:
+                    _clear_flat_symbol_state(persisted, symbol, now_ts, cfg)
                 continue
+
+            # Determine whether this clip completely flattens the position (or leaves only dust).
+            try:
+                rem_qty = max(Decimal("0"), Decimal(pos.abs_qty_text) - Decimal(close_qty))
+            except InvalidOperation:
+                rem_qty = Decimal("0")
+            if perp:
+                leaves_dust = rem_qty == 0 or format_qty_for_instrument(rem_qty, inc, min_q) == "0"
+            else:
+                leaves_dust = rem_qty <= Decimal("0.00000001")
+            is_full_exit = is_exit_target and leaves_dust
+
             side = "sell" if is_closing_long else "buy"
             est_usd = round(float(close_qty) * unit_value, 2)
             order_req: dict[str, Any] | None = None
@@ -2522,7 +2629,9 @@ def plan_cycle(
                 remaining_cash += est_usd * 0.98
             continue
 
-        # Opening or adding same-side exposure.
+        # Opening or staging leg 2 of same-side exposure (never add when latched for exit).
+        if symbol in persisted.pending_exits:
+            continue
         is_opening_long = pos.qty >= 0.0 and delta_usd > 0.0
         is_opening_short = pos.qty <= 0.0 and delta_usd < 0.0
         if not (is_opening_long or is_opening_short):
@@ -2531,30 +2640,27 @@ def plan_cycle(
             continue
         if abs(delta_usd) < min_delta_usd:
             continue
-        # 2-tranche staged entry: cap initial tranche from flat; enforce add_spacing_sec on adds.
-        desired_usd = abs(delta_usd)
-        if pos.qty == 0.0:
-            first_cap = max(min_tranche_usd, 0.50 * abs(target_value))
-            desired_usd = min(desired_usd, first_cap)
-        else:
+        if pos.qty != 0.0:
             if (
                 len(kept_held_symbols) > cfg.max_concurrent_positions
-                or decision.reason == "min_hold_suppress_hysteresis"
-                or (is_opening_long and (decision.trend_z is None or decision.trend_z < cfg.entry_z))
-                or (is_opening_short and (decision.trend_z is None or decision.trend_z > -cfg.entry_z))
+                or decision.reason == "min_hold_active"
+                or decision.mr_score == 0.0
+                or (is_opening_long and decision.mr_score <= 0.0)
+                or (is_opening_short and decision.mr_score >= 0.0)
             ):
                 continue
             last_add = persisted.last_add_at.get(symbol, 0.0)
             if last_add > 0.0 and (now_ts - last_add) < cfg.add_spacing_sec:
                 continue
 
+        desired_usd = abs(delta_usd)
         order_usd = floor_usd(min(desired_usd, max_order_usd, remaining_cash))
         if order_usd < min_delta_usd or order_usd <= 0.0:
             continue
 
         side = "buy" if is_opening_long else "sell"
         if perp:
-            qty_str = format_qty_for_instrument(order_usd / unit_value, inc, min_q)
+            qty_str = cap_qty_to_order_usd(order_usd / unit_value, unit_value, max_order_usd, inc, min_q)
             if qty_str == "0" or float(qty_str) <= 0.0:
                 continue
             est_usd = round(float(qty_str) * unit_value, 2)
@@ -2601,6 +2707,7 @@ def plan_cycle(
     return {
         "drawdown_state": dd_state,
         "utc_day_state": utc_day_state,
+        "pending_exits": dict(persisted.pending_exits),
         "max_concurrent_positions": cfg.max_concurrent_positions,
         "selected_new_entries": sorted(selected_entries),
         "fill_pacing": evaluate_fill_pacing(persisted.window_fills_seen, now_ts),
@@ -2611,14 +2718,14 @@ def plan_cycle(
                 "action": d.action,
                 "reason": d.reason,
                 "target_frac": round(capped_fracs.get(d.symbol, 0.0), 6),
-                "trend_z": round(d.trend_z, 4) if d.trend_z is not None else None,
-                "ret_mid": round(d.ret_mid, 6) if d.ret_mid is not None else None,
-                "ret_slow": round(d.ret_slow, 6) if d.ret_slow is not None else None,
-                "sigma_daily": round(d.sigma_daily, 6) if d.sigma_daily is not None else None,
-                "stretch_z": round(d.stretch_z, 4) if d.stretch_z is not None else None,
-                "last_bar_z": round(d.last_bar_z, 4) if d.last_bar_z is not None else None,
+                "mr_score": round(d.mr_score, 4),
+                "zf": round(d.zf, 4) if d.zf is not None else None,
+                "r1": round(d.r1, 6) if d.r1 is not None else None,
+                "rf": round(d.rf, 6) if d.rf is not None else None,
+                "sh": round(d.sh, 6) if d.sh is not None else None,
+                "turn_intact": d.turn_intact,
                 "pnl_pct": round(d.pnl_pct, 6) if d.pnl_pct is not None else None,
-                "peak_pnl_pct": round(d.peak_pnl_pct, 6) if d.peak_pnl_pct is not None else None,
+                "peak_ret": round(d.peak_ret, 6) if d.peak_ret is not None else None,
                 "funding_hourly": round(d.funding_hourly, 8) if d.funding_hourly is not None else None,
             }
             for d in signals.values()
@@ -2662,10 +2769,7 @@ def run_step(
     positions = parse_positions(pos_list, persisted.entry_prices)
     for sym in cfg.symbols:
         if positions.get(sym, PositionInfo()).qty == 0.0:
-            persisted.entry_prices.pop(sym, None)
-            persisted.peak_pnl_pct.pop(sym, None)
-            persisted.last_add_at.pop(sym, None)
-            persisted.opened_at.pop(sym, None)
+            _clear_flat_symbol_state(persisted, sym, t, cfg)
 
     seeded_count = 0
     if cfg.use_public_prices:
@@ -2712,9 +2816,16 @@ def run_step(
 
     executed: list[dict[str, Any]] = []
     refused = 0
+    close_failed = False
     for item in plan["planned_orders"]:
         symbol = item["symbol"]
         side = item["side"]
+        pos_eff = item.get("position_effect")
+        is_close_order = pos_eff == "close" or (pos_eff is None and side == "sell")
+        if close_failed and not is_close_order:
+            print(f"[{utc_now_iso(t)}] {symbol} open skipped due to prior refused close this cycle", file=sys.stderr)
+            continue
+        # Monotonic wall-clock-floored tag persisted atomically BEFORE POST /v1/orders.
         cid = persisted.next_client_order_id(now_ts=t, state_file=cfg.state_file)
         order_request = build_order_request(
             symbol=symbol,
@@ -2723,13 +2834,15 @@ def run_step(
             notional_usd=item["notional_usd"],
             qty_text=item["qty_text"],
             allow_perps=cfg.allow_perps,
-            position_effect=item.get("position_effect"),
+            position_effect=pos_eff,
         )
         persisted.record_order_attempt(cid, state_file=cfg.state_file, now_ts=t)
         try:
             accepted = api_fn(cfg.base_url, runtime.api_key, "/v1/orders", order_request)
         except (RuntimeError, OSError) as exc:
             refused += 1
+            if is_close_order:
+                close_failed = True
             print(f"[{utc_now_iso(t)}] {symbol} order refused id={cid}: {exc}", file=sys.stderr)
             continue
         accepted_order = accepted.get("order") if isinstance(accepted.get("order"), dict) else {}
@@ -2748,10 +2861,9 @@ def run_step(
         if is_open_or_add:
             prev_pos = positions.get(symbol, PositionInfo())
             fill_price = float(item["price"])
-            if item["qty_text"] is not None:
-                add_qty = float(item["qty_text"])
-            else:
-                add_qty = float(item["notional_usd"] or 0.0) / fill_price if fill_price > 0.0 else 0.0
+            add_qty = float(item["qty_text"]) if item["qty_text"] is not None else (
+                float(item["notional_usd"] or 0.0) / fill_price if fill_price > 0.0 else 0.0
+            )
             same_side = (side == "buy" and prev_pos.qty > 0.0) or (side == "sell" and prev_pos.qty < 0.0)
             if same_side and prev_pos.entry_price is not None and add_qty > 0.0:
                 prev_abs = abs(prev_pos.qty)
@@ -2760,16 +2872,19 @@ def run_step(
                 ) / (prev_abs + add_qty)
             else:
                 persisted.entry_prices[symbol] = fill_price
-                persisted.peak_pnl_pct.pop(symbol, None)
-                persisted.opened_at[symbol] = t
+                persisted.peak_ret.pop(symbol, None)
+                persisted.opened_ts[symbol] = t
             persisted.last_add_at[symbol] = t
         elif item["is_full_exit"]:
+            exit_reason = persisted.pending_exits.get(symbol, item["reason"])
+            cd = cooldown_for_exit_reason(exit_reason, cfg)
+            persisted.pending_exits.pop(symbol, None)
             persisted.entry_prices.pop(symbol, None)
-            persisted.peak_pnl_pct.pop(symbol, None)
+            persisted.peak_ret.pop(symbol, None)
             persisted.last_add_at.pop(symbol, None)
-            persisted.opened_at.pop(symbol, None)
-            cd = cfg.stop_loss_cooldown_sec if item["is_stop_loss"] else cfg.cooldown_sec
-            persisted.cooldowns[symbol] = t + cd
+            persisted.opened_ts.pop(symbol, None)
+            if cd > 0.0:
+                persisted.cooldowns[symbol] = t + cd
         persisted.save(cfg.state_file, now_ts=t)
         size_desc = f"${order_request['notional']}" if "notional" in order_request else str(order_request["qty"])
         eff_desc = f" eff={order_request['position_effect']}" if "position_effect" in order_request else ""
@@ -2795,16 +2910,38 @@ def run_step(
     print(
         f"[{utc_now_iso(t)}] cycle eq=${equity:.2f} open_eq=${utc_st['open_equity_usd']:.2f} "
         f"day_ret={utc_st['day_return_pct'] * 100:+.2f}% gross={plan['gross_target_exposure']:.4f} "
-        f"active={active_pos}/{cfg.max_concurrent_positions} seeded={seeded_count} "
-        f"orders={len(executed)}/{len(executed) + refused} refused={refused} "
+        f"active={active_pos}/{cfg.max_concurrent_positions} pend={len(persisted.pending_exits)} "
+        f"seeded={seeded_count} orders={len(executed)}/{len(executed) + refused} refused={refused} "
         f"dd={dd['drawdown_pct'] * 100:.2f}% utc_lock={utc_st['locked']} "
         f"utc_cd={utc_st['cooldown_active']} halt={dd['circuit_breaker_halted']}"
     )
     return {"status": "ok", "plan": plan, "executed": executed, "refused": refused, "seeded_count": seeded_count}
 
 
-def build_synthetic_dry_run_series(symbol: str, bars: int = 28) -> list[float]:
-    """Deterministic offline 5m price bars for verifying --dry-run without network access."""
+def _make_exhaustion_turn_series(
+    p0: float,
+    direction: str,
+    step_4h: float = 0.012,
+    bounce_1h: float = 0.004,
+) -> list[float]:
+    """Build 25 closed 1h bars ending with a 4h exhaustion + 1h reversal turn."""
+    bars = [p0 * math.exp(0.0004 * math.sin(i * 1.1)) for i in range(21)]
+    anchor = bars[-1]
+    if direction == "long":
+        # 3 sharp down bars followed by a 1h bounce bar -> zf <= -1.60, r1 > 0.
+        bars.extend([anchor * (1.0 - step_4h), anchor * (1.0 - 2.0 * step_4h), anchor * (1.0 - 3.0 * step_4h)])
+        bars.append(bars[-1] * (1.0 + bounce_1h))
+    elif direction == "short":
+        # 3 sharp up bars followed by a 1h fade bar -> zf >= +1.60, r1 < 0.
+        bars.extend([anchor * (1.0 + step_4h), anchor * (1.0 + 2.0 * step_4h), anchor * (1.0 + 3.0 * step_4h)])
+        bars.append(bars[-1] * (1.0 - bounce_1h))
+    else:
+        bars.extend([anchor * (1.0 + 0.0003 * math.cos(i)) for i in range(4)])
+    return [round(p, 6) for p in bars]
+
+
+def build_synthetic_dry_run_series(symbol: str) -> tuple[list[float], float]:
+    """Deterministic offline 25 closed 1h bars + live_mid for verifying v4 --dry-run."""
     base = symbol_base(symbol)
     base_prices = {
         "BTC": 95000.0,
@@ -2815,33 +2952,37 @@ def build_synthetic_dry_run_series(symbol: str, bars: int = 28) -> list[float]:
         "NEAR": 5.5,
         "XRP": 2.4,
         "DOGE": 0.34,
-        "LINK": 22.0,
+        "ADA": 0.90,
+        "UNI": 12.5,
     }
     p0 = base_prices.get(base, 100.0)
     if base == "BTC":
-        # Steady upward drift -> enters long on BTC-PERP.HYPERLIQUID / BTC-USD.
-        return [round(p0 * math.exp(0.00055 * i + 0.0004 * math.sin(i * 0.7)), 6) for i in range(bars)]
+        bars = _make_exhaustion_turn_series(p0, "long", step_4h=0.015, bounce_1h=0.005)
+        return bars, bars[-1] * 1.001
     if base == "ETH":
-        # Steady downward drift -> enters short on ETH-PERP.HYPERLIQUID.
-        return [round(p0 * math.exp(-0.00055 * i + 0.0004 * math.sin(i * 0.7)), 6) for i in range(bars)]
-    if base == "HYPE":
-        # Strong uptrend paired with crowded positive funding in run_dry_run -> tests funding guard.
-        return [round(p0 * math.exp(0.00058 * i + 0.0003 * math.cos(i * 0.8)), 6) for i in range(bars)]
+        bars = _make_exhaustion_turn_series(p0, "short", step_4h=0.011, bounce_1h=0.005)
+        return bars, bars[-1] * 0.999
     if base == "ZEC":
-        # Mild upward drift -> second long entry testing signed gross exposure cap.
-        return [round(p0 * math.exp(0.00045 * i + 0.00035 * math.cos(i * 0.9)), 6) for i in range(bars)]
+        bars = _make_exhaustion_turn_series(p0, "long", step_4h=0.010, bounce_1h=0.005)
+        return bars, bars[-1] * 1.001
+    if base == "HYPE":
+        # Valid long signal blocked by crowded positive funding in run_dry_run.
+        bars = _make_exhaustion_turn_series(p0, "long", step_4h=0.012, bounce_1h=0.005)
+        return bars, bars[-1] * 1.001
     if base == "SOL":
-        # Sharp vertical spike on final bar -> tests overextension filter.
-        pts = [p0 * math.exp(0.0003 * i + 0.0003 * math.sin(i)) for i in range(bars - 1)]
-        pts.append(pts[-1] * 1.022)
-        return [round(p, 6) for p in pts]
+        # Closed 1h turned up, but live_mid slipped back below c[-2] -> turn_intact False!
+        bars = _make_exhaustion_turn_series(p0, "long", step_4h=0.012, bounce_1h=0.004)
+        return bars, bars[-2] * 0.998
+    if base == "ADA":
+        # Valid short signal -> tests MAX_POSITIONS=3 ranking cap.
+        bars = _make_exhaustion_turn_series(p0, "short", step_4h=0.009, bounce_1h=0.004)
+        return bars, bars[-1] * 0.999
     if base == "XRP":
-        # Reversing upward from lower price -> closes synthetic held short via position_effect="close".
-        return [round(p0 * math.exp(0.00050 * i + 0.0003 * math.sin(i * 0.6)), 6) for i in range(bars)]
-    if base == "DOGE":
-        # Flat/noisy -> stays flat.
-        return [round(p0 * math.exp(0.00005 * math.sin(i * 0.8)), 6) for i in range(bars)]
-    return [round(p0 * math.exp(-0.0001 * i + 0.0003 * math.sin(i * 0.8)), 6) for i in range(bars)]
+        # Synthetic held legacy short facing an oversold bounce -> legacy_v3_cleanup 2-leg close!
+        bars = _make_exhaustion_turn_series(p0, "long", step_4h=0.012, bounce_1h=0.005)
+        return bars, bars[-1] * 1.001
+    bars = _make_exhaustion_turn_series(p0, "flat")
+    return bars, bars[-1]
 
 
 def run_dry_run(
@@ -2869,27 +3010,26 @@ def run_dry_run(
         quotes = fetch_public_quotes(cfg.symbols, now_ts=t)
     else:
         for sym in cfg.symbols:
-            series = build_synthetic_dry_run_series(sym, bars=cfg.slow_window + 4)
-            runtime.history[sym] = deque(series[:-1], maxlen=HISTORY_MAXLEN)
-            runtime.priced_at[sym] = t - cfg.poll_sec
-            runtime.last_bar_bucket[sym] = int((t - cfg.bar_sec) // cfg.bar_sec)
-            last_p = series[-1]
-            half_spread = last_p * 0.0001  # 2 bps total spread
+            bars, live_mid = build_synthetic_dry_run_series(sym)
+            runtime.history[sym] = deque(bars, maxlen=HISTORY_MAXLEN)
+            runtime.candle_hour_bucket[sym] = int(t // cfg.bar_sec)
+            half_spread = live_mid * 0.0001  # 2 bps total spread
             base = symbol_base(sym)
             funding = 0.0005 if base == "HYPE" else (0.00005 if is_perp_symbol(sym) else None)
             quotes[sym] = MarketQuote(
                 symbol=sym,
-                mid=last_p,
-                bid=last_p - half_spread,
-                ask=last_p + half_spread,
+                mid=live_mid,
+                bid=live_mid - half_spread,
+                ask=live_mid + half_spread,
                 timestamp=t,
                 volume_24h_usd=150_000_000.0,
                 source="synthetic_offline",
                 funding_hourly=funding,
             )
-            # Include a synthetic held short on XRP perp to exercise position_effect="close".
+            # Legacy XRP short ~$3,600 (0.36x) triggers legacy_v3_cleanup 2-leg close (clip 1 <= $2,400).
             if sym == "XRP-PERP.HYPERLIQUID":
-                positions[sym] = PositionInfo(qty=-100.0, qty_text="-100", entry_price=series[-1] * 0.998)
+                xrp_qty = int(math.floor((0.36 * equity) / live_mid))
+                positions[sym] = PositionInfo(qty=-float(xrp_qty), qty_text=f"-{xrp_qty}", entry_price=live_mid)
 
     plan = plan_cycle(
         runtime,
@@ -2923,6 +3063,7 @@ def run_dry_run(
             {
                 "reason": item["reason"],
                 "est_usd": item["est_usd"],
+                "is_full_exit": item["is_full_exit"],
                 "order": order_req,
             }
         )
@@ -2937,6 +3078,8 @@ def run_dry_run(
     return {
         "mode": "dry_run",
         "quote_mode": "live_readonly_public" if live_quotes else "synthetic_offline",
+        "strategy_version": STRATEGY_VERSION,
+        "strategy_name": STRATEGY_NAME,
         "competition": COMPETITION_SLUG,
         "asset_class": ASSET_CLASS,
         "commit8": cfg.commit8,
@@ -2945,18 +3088,19 @@ def run_dry_run(
         "bar_sec": cfg.bar_sec,
         "poll_sec": cfg.poll_sec,
         "max_asset_frac": cfg.max_asset_frac,
+        "max_single_order_frac": cfg.max_single_order_frac,
         "max_gross_exposure": cfg.max_gross_exposure,
         "max_concurrent_positions": cfg.max_concurrent_positions,
         "min_hold_sec": cfg.min_hold_sec,
-        "entry_z": cfg.entry_z,
-        "exit_z": cfg.exit_z,
-        "min_trend_return": cfg.min_trend_return,
+        "max_hold_sec": cfg.max_hold_sec,
+        "mr_entry_z": cfg.mr_entry_z,
         "allow_perps": cfg.allow_perps,
         "allow_perps_false_refuses_perps": perp_disabled_refused,
         "symbols_configured": list(cfg.symbols),
         "symbols_rejected": rejected_symbols,
         "drawdown_state": plan["drawdown_state"],
         "utc_day_state": plan["utc_day_state"],
+        "pending_exits": plan["pending_exits"],
         "fill_pacing": plan["fill_pacing"],
         "sample_mppm": {
             "gamma10": round(compute_mppm(sample_daily, gamma=MPPM_GAMMA_PRIMARY), 4),
@@ -3004,10 +3148,11 @@ def load_config(args: argparse.Namespace) -> tuple[BotConfig, list[str]]:
         commit8_raw = required_env("RACE_COMMIT8")
 
     poll_sec = max(10, int(os.environ.get("POLL_INTERVAL_SEC", "30")))
-    max_asset_frac = float(os.environ.get("MAX_POSITION_FRAC", "0.22"))
-    max_gross_exposure = float(os.environ.get("MAX_GROSS_EXPOSURE", "0.88"))
-    max_concurrent_positions = max(1, int(os.environ.get("MAX_CONCURRENT_POSITIONS", str(MAX_CONCURRENT_POSITIONS))))
-    min_hold_sec = max(0.0, float(os.environ.get("MIN_HOLD_SEC", "900")))
+    max_asset_frac = float(os.environ.get("MAX_POSITION_FRAC", str(TARGET_ASSET_FRAC)))
+    max_gross_exposure = float(os.environ.get("MAX_GROSS_EXPOSURE", str(MAX_GROSS_FRAC)))
+    max_concurrent_positions = max(1, int(os.environ.get("MAX_CONCURRENT_POSITIONS", str(MAX_POSITIONS))))
+    min_hold_sec = max(0.0, float(os.environ.get("MIN_HOLD_SEC", str(int(MIN_HOLD_SEC)))))
+    max_hold_sec = max(min_hold_sec, float(os.environ.get("MAX_HOLD_SEC", str(int(MAX_HOLD_SEC)))))
     agent_handle = load_agent_handle()
     price_feed_url = os.environ.get("PRICE_FEED_URL", "").strip()
     reference_prices = parse_reference_prices()
@@ -3034,6 +3179,7 @@ def load_config(args: argparse.Namespace) -> tuple[BotConfig, list[str]]:
         max_gross_exposure=max_gross_exposure,
         max_concurrent_positions=max_concurrent_positions,
         min_hold_sec=min_hold_sec,
+        max_hold_sec=max_hold_sec,
         allow_perps=allow_perps,
         agent_handle=agent_handle,
         price_feed_url=price_feed_url,
@@ -3046,6 +3192,7 @@ def load_config(args: argparse.Namespace) -> tuple[BotConfig, list[str]]:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    install_signal_handlers()
     args = parse_args(argv)
     cfg, rejected = load_config(args)
     if args.dry_run:
@@ -3075,11 +3222,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     runtime = BotRuntime(cfg=cfg, api_key=api_key, persisted=persisted)
 
     print(
-        f"Starting {COMPETITION_SLUG} bot v3 (asset_class={ASSET_CLASS}, tif={TIME_IN_FORCE}, "
-        f"symbols={','.join(cfg.symbols)}, commit8={cfg.commit8}, poll_sec={cfg.poll_sec}, "
-        f"bar_sec={cfg.bar_sec}, max_asset_frac={cfg.max_asset_frac}, "
+        f"Starting {COMPETITION_SLUG} bot {STRATEGY_VERSION} ({STRATEGY_NAME}, "
+        f"asset_class={ASSET_CLASS}, tif={TIME_IN_FORCE}, symbols={','.join(cfg.symbols)}, "
+        f"commit8={cfg.commit8}, poll_sec={cfg.poll_sec}, bar_sec={cfg.bar_sec}, "
+        f"max_asset_frac={cfg.max_asset_frac}, max_single_order_frac={cfg.max_single_order_frac}, "
         f"max_gross_exposure={cfg.max_gross_exposure}, max_concurrent={cfg.max_concurrent_positions}, "
-        f"min_hold_sec={cfg.min_hold_sec}, allow_perps={cfg.allow_perps}, handle={cfg.agent_handle or 'auto'})"
+        f"min_hold_sec={cfg.min_hold_sec}, max_hold_sec={cfg.max_hold_sec}, "
+        f"allow_perps={cfg.allow_perps}, handle={cfg.agent_handle or 'auto'})"
     )
 
     while True:
