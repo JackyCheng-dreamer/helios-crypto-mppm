@@ -16,6 +16,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlsplit
 
 BOT_PYTHON_DIR = Path(__file__).resolve().parent
 BOT_ROOT_DIR = BOT_PYTHON_DIR.parent
@@ -70,14 +71,14 @@ class TestMPPMAndDrawdown(unittest.TestCase):
         self.assertEqual(bot.compute_max_drawdown([100.0, 0.0, 50.0]), 1.0)
 
     def test_mppm_optimal_fraction_scales_and_caps(self) -> None:
-        f_g3 = bot.compute_mppm_optimal_fraction(0.002, 0.0025, gamma=3.0, max_frac=0.095)
-        f_g10 = bot.compute_mppm_optimal_fraction(0.002, 0.0025, gamma=10.0, max_frac=0.095)
+        f_g3 = bot.compute_mppm_optimal_fraction(0.002, 0.0025, gamma=3.0, max_frac=0.24)
+        f_g10 = bot.compute_mppm_optimal_fraction(0.002, 0.0025, gamma=10.0, max_frac=0.24)
         self.assertLess(f_g10, f_g3)
-        f_high_vol = bot.compute_mppm_optimal_fraction(0.002, 0.0064, gamma=10.0, max_frac=0.095)
+        f_high_vol = bot.compute_mppm_optimal_fraction(0.002, 0.0064, gamma=10.0, max_frac=0.24)
         self.assertLess(f_high_vol, f_g10)
         self.assertEqual(bot.compute_mppm_optimal_fraction(-0.001, 0.0025, gamma=10.0), 0.0)
         self.assertEqual(bot.compute_mppm_optimal_fraction(0.001, 0.0, gamma=10.0), 0.0)
-        self.assertLessEqual(bot.compute_mppm_optimal_fraction(1.0, 0.0001, gamma=1.0, max_frac=0.50), 0.095)
+        self.assertLessEqual(bot.compute_mppm_optimal_fraction(1.0, 0.0001, gamma=1.0, max_frac=0.50), 0.24)
 
 
 class TestCryptoGuardAndTagging(unittest.TestCase):
@@ -87,8 +88,15 @@ class TestCryptoGuardAndTagging(unittest.TestCase):
             self.assertTrue(cfg.allow_perps)
             self.assertEqual(cfg.symbols, bot.DEFAULT_SYMBOLS)
             self.assertEqual(rejected, [])
-            self.assertEqual(cfg.poll_sec, 20)
+            self.assertEqual(cfg.poll_sec, 30)
             self.assertEqual(cfg.bar_sec, 300)
+            self.assertEqual(cfg.max_asset_frac, 0.22)
+            self.assertEqual(cfg.max_gross_exposure, 0.88)
+            self.assertEqual(cfg.max_concurrent_positions, 4)
+            self.assertEqual(cfg.min_hold_sec, 900.0)
+            self.assertEqual(cfg.entry_z, 1.00)
+            self.assertEqual(cfg.exit_z, 0.30)
+            self.assertEqual(cfg.min_trend_return, 0.0028)
         for truthy in ("1", "true", "TRUE", "yes", "Yes"):
             self.assertTrue(bot.parse_bool_env("ALLOW_PERPS", default=False, raw=truthy))
         for falsy in ("0", "false", "FALSE", "no", "No"):
@@ -325,24 +333,25 @@ class TestQuoteGuardsAndExposureCaps(unittest.TestCase):
         self.assertEqual(bot.validate_quote(crossed, self.now, self.cfg), (False, "invalid_price"))
 
     def test_sizing_and_signed_gross_exposure_hard_caps(self) -> None:
-        cfg = bot.BotConfig(commit8="1234abcd", max_asset_frac=0.50, max_gross_exposure=0.90)
-        self.assertEqual(cfg.max_asset_frac, 0.095)
-        self.assertEqual(cfg.max_gross_exposure, 0.50)
+        cfg = bot.BotConfig(commit8="1234abcd", max_asset_frac=0.50, max_gross_exposure=1.50)
+        self.assertEqual(cfg.max_asset_frac, 0.24)
+        self.assertEqual(cfg.max_gross_exposure, 0.92)
+        self.assertEqual(bot.EXCHANGE_MAX_ORDER_FRAC, 0.24)
 
         capped = bot.cap_gross_exposure(
             {
-                "BTC-PERP.HYPERLIQUID": 0.20,
-                "ETH-PERP.HYPERLIQUID": -0.20,
-                "SOL-PERP.HYPERLIQUID": 0.20,
-                "HYPE-PERP.HYPERLIQUID": -0.20,
-                "ZEC-PERP.HYPERLIQUID": 0.20,
-                "NEAR-PERP.HYPERLIQUID": -0.20,
+                "BTC-PERP.HYPERLIQUID": 0.40,
+                "ETH-PERP.HYPERLIQUID": -0.40,
+                "SOL-PERP.HYPERLIQUID": 0.40,
+                "HYPE-PERP.HYPERLIQUID": -0.40,
+                "ZEC-PERP.HYPERLIQUID": 0.40,
+                "NEAR-PERP.HYPERLIQUID": -0.40,
             },
-            max_asset_frac=0.095,
-            max_gross_exposure=0.50,
+            max_asset_frac=0.24,
+            max_gross_exposure=0.92,
         )
-        self.assertTrue(all(abs(v) <= 0.095 + 1e-12 for v in capped.values()))
-        self.assertAlmostEqual(sum(abs(v) for v in capped.values()), 0.50, places=9)
+        self.assertTrue(all(abs(v) <= 0.24 + 1e-12 for v in capped.values()))
+        self.assertAlmostEqual(sum(abs(v) for v in capped.values()), 0.92, places=9)
         self.assertLess(capped["ETH-PERP.HYPERLIQUID"], 0.0)
 
 
@@ -358,12 +367,12 @@ class TestSignalsRiskAndExecution(unittest.TestCase):
         d_long = bot.evaluate_signal("BTC-PERP.HYPERLIQUID", uptrend, self.cfg, funding_hourly=0.00005)
         self.assertEqual(d_long.action, "enter_long")
         self.assertGreater(d_long.target_frac, 0.0)
-        self.assertLessEqual(d_long.target_frac, 0.095)
+        self.assertLessEqual(d_long.target_frac, 0.24)
 
         d_short = bot.evaluate_signal("ETH-PERP.HYPERLIQUID", downtrend, self.cfg, funding_hourly=-0.00005)
         self.assertEqual(d_short.action, "enter_short")
         self.assertLess(d_short.target_frac, 0.0)
-        self.assertGreaterEqual(d_short.target_frac, -0.095)
+        self.assertGreaterEqual(d_short.target_frac, -0.24)
 
         # Spot symbol blocks shorts.
         d_spot_short = bot.evaluate_signal("ETH-USD", downtrend, self.cfg)
@@ -392,28 +401,34 @@ class TestSignalsRiskAndExecution(unittest.TestCase):
         self.assertEqual(d_no_flip_s.target_frac, 0.0)
 
     def test_trailing_profit_lock_and_tight_stop_loss_long_and_short(self) -> None:
-        # Long stop-loss at -1.4%.
+        # Long stop-loss at -1.3% (bypasses min_hold_sec=900).
         long_pos = bot.PositionInfo(qty=0.01, qty_text="0.01", entry_price=100_000.0)
-        d_sl_l = bot.evaluate_signal("BTC-PERP.HYPERLIQUID", [98_500.0] * 5, self.cfg, position=long_pos)
+        d_sl_l = bot.evaluate_signal("BTC-PERP.HYPERLIQUID", [98_600.0] * 5, self.cfg, position=long_pos, hold_sec=10.0)
         self.assertEqual(d_sl_l.action, "exit_long")
         self.assertTrue(d_sl_l.reason.startswith("stop_loss:"))
 
-        # Short stop-loss at -1.4% (price rises +1.5%).
+        # Short stop-loss at -1.3% (price rises +1.4%, bypasses min_hold_sec=900).
         short_pos = bot.PositionInfo(qty=-1.0, qty_text="-1", entry_price=100.0)
-        d_sl_s = bot.evaluate_signal("SOL-PERP.HYPERLIQUID", [101.5] * 5, self.cfg, position=short_pos)
+        d_sl_s = bot.evaluate_signal("SOL-PERP.HYPERLIQUID", [101.4] * 5, self.cfg, position=short_pos, hold_sec=10.0)
         self.assertEqual(d_sl_s.action, "exit_short")
         self.assertTrue(d_sl_s.reason.startswith("stop_loss:"))
 
-        # Long trailing profit lock: peaked at +1.0%, pulled back to +0.5% (<= max(0.0028, 0.010 - 0.0042) = 0.0058).
+        # Peak below +0.95% arm threshold must NOT trigger trailing profit lock.
+        d_not_armed = bot.evaluate_signal(
+            "BTC-PERP.HYPERLIQUID", [100_400.0] * 5, self.cfg, position=long_pos, peak_pnl_pct=0.0090, hold_sec=10.0
+        )
+        self.assertEqual(d_not_armed.action, "hold_long")
+
+        # Long trailing profit lock: peaked at +1.10%, lock = max(0.0040, 0.0110 - 0.0038) = 0.0072 (bypasses min_hold_sec).
         d_trail_l = bot.evaluate_signal(
-            "BTC-PERP.HYPERLIQUID", [100_500.0] * 5, self.cfg, position=long_pos, peak_pnl_pct=0.010
+            "BTC-PERP.HYPERLIQUID", [100_700.0] * 5, self.cfg, position=long_pos, peak_pnl_pct=0.0110, hold_sec=10.0
         )
         self.assertEqual(d_trail_l.action, "exit_long")
         self.assertTrue(d_trail_l.reason.startswith("trailing_profit_lock:"))
 
-        # Short trailing profit lock: entry 100, price 99.5 (+0.5% PnL), peaked at +0.9% -> locks out <= 0.0048? Check +0.4% (99.6).
+        # Short trailing profit lock: entry 100, price 99.4 (+0.60% PnL), peaked at +1.00% -> lock 0.0062.
         d_trail_s = bot.evaluate_signal(
-            "SOL-PERP.HYPERLIQUID", [99.6] * 5, self.cfg, position=short_pos, peak_pnl_pct=0.009
+            "SOL-PERP.HYPERLIQUID", [99.4] * 5, self.cfg, position=short_pos, peak_pnl_pct=0.0100, hold_sec=10.0
         )
         self.assertEqual(d_trail_s.action, "exit_short")
         self.assertTrue(d_trail_s.reason.startswith("trailing_profit_lock:"))
@@ -485,6 +500,8 @@ class TestSignalsRiskAndExecution(unittest.TestCase):
             def fake_api(base_url: str, api_key: str, path: str, payload: dict[str, object] | None = None) -> dict[str, object]:
                 if path.startswith("/v1/instruments"):
                     return {"items": [{"symbol": "BTC-PERP.HYPERLIQUID", "qty_increment": "0.00001", "min_qty": "0.00001"}]}
+                if path.startswith("/v1/agents/"):
+                    return {"splits": [{"date": bot.utc_date_str(self.now), "open_equity": "10000.00"}]}
                 if path == "/v1/account":
                     return {"equity": "10000.00", "buying_power": "10000.00"}
                 if path == "/v1/positions":
@@ -549,9 +566,13 @@ class TestCLIAndSandboxEntrypoint(unittest.TestCase):
         self.assertEqual(doc["network_mutations"], 0)
         self.assertTrue(doc["allow_perps"])
         self.assertTrue(doc["allow_perps_false_refuses_perps"])
-        self.assertLessEqual(doc["max_asset_frac"], 0.095)
-        self.assertLessEqual(doc["max_gross_exposure"], 0.50)
-        self.assertLessEqual(doc["gross_target_exposure"], 0.50)
+        self.assertEqual(doc["poll_sec"], 30)
+        self.assertEqual(doc["max_concurrent_positions"], 4)
+        self.assertEqual(doc["min_hold_sec"], 900.0)
+        self.assertIn("utc_day_state", doc)
+        self.assertLessEqual(doc["max_asset_frac"], 0.24)
+        self.assertLessEqual(doc["max_gross_exposure"], 0.92)
+        self.assertLessEqual(doc["gross_target_exposure"], 0.92)
         self.assertTrue(doc["tagging"]["valid_format_all"])
         self.assertEqual(doc["tagging"]["tagged_share"], 1.0)
         actions = {s["action"] for s in doc["signals"]}
@@ -726,6 +747,8 @@ class TestLiveRaceRegressionGuards(unittest.TestCase):
             def fake_api(base_url: str, api_key: str, path: str, payload: dict[str, object] | None = None) -> dict[str, object]:
                 if path.startswith("/v1/instruments"):
                     return {"items": []}
+                if path.startswith("/v1/agents/"):
+                    return {}
                 if path == "/v1/account":
                     return {"equity": "10000.00", "buying_power": "10000.00"}
                 if path == "/v1/positions":
@@ -807,6 +830,329 @@ class TestLiveRaceRegressionGuards(unittest.TestCase):
             doc = bot.fetch_json(bot.HYPERLIQUID_INFO_URL, {"type": "candleSnapshot"}, sleep_fn=lambda _: None)
         self.assertIsInstance(doc, list)
         self.assertEqual(fq_calls, 2)
+
+
+class TestV3UtcDayGuardsAndAntiChurn(unittest.TestCase):
+    def setUp(self) -> None:
+        self.cfg = bot.BotConfig(commit8="abcd1234", agent_handle="helios-spot-mppm")
+        # 2026-12-29T10:00:00Z
+        self.ts_day1_10 = bot.parse_iso_ts("2026-12-29T10:00:00Z")
+        self.ts_day1_19 = bot.parse_iso_ts("2026-12-29T19:00:00Z")
+        self.ts_day1_20 = bot.parse_iso_ts("2026-12-29T20:00:00Z")
+        self.ts_day2_00 = bot.parse_iso_ts("2026-12-30T00:05:00Z")
+
+    def test_window_open_equity_parsing_caching_and_fallback(self) -> None:
+        today = bot.utc_date_str(self.ts_day1_10)
+        real_payload = {
+            "splits": [
+                {"day": "2026-12-28", "open_equity": "100000", "close_equity": "100000", "fills": 0},
+                {
+                    "day": today,
+                    "open_equity": "100000",
+                    "close_equity": "99842.32531816254645",
+                    "fills": 17,
+                },
+            ]
+        }
+        self.assertEqual(bot.parse_window_open_equity(real_payload, today), 100000.0)
+        self.assertEqual(
+            bot.parse_window_open_equity({"window": {"days": [{"timestamp": "2026-12-29T00:00:00Z", "opening_equity": 9950.0}]}}, today),
+            9950.0,
+        )
+        self.assertIsNone(bot.parse_window_open_equity({"splits": [{"day": "2026-12-28", "open_equity": "100000"}]}, today))
+
+        # Verify handle read safely from PREDICTED.json and fallback on missing/bad file.
+        self.assertEqual(bot.load_agent_handle(BOT_ROOT_DIR / "PREDICTED.json"), "helios-spot-mppm")
+        self.assertEqual(bot.load_agent_handle(BOT_ROOT_DIR / "nonexistent_file.json"), "")
+
+        runtime = bot.BotRuntime(cfg=self.cfg, api_key="secret", persisted=bot.PersistedState(commit8=self.cfg.commit8))
+        calls = 0
+
+        def fake_api(base_url: str, api_key: str, path: str, payload: dict[str, object] | None = None) -> dict[str, object]:
+            nonlocal calls
+            calls += 1
+            parts = urlsplit(path)
+            self.assertEqual(parts.path, "/v1/agents/helios-spot-mppm/window")
+            qs = parse_qs(parts.query)
+            self.assertEqual(qs.get("class"), ["crypto"])
+            self.assertEqual(qs.get("from"), [f"{today}T00:00:00Z"])
+            self.assertEqual(qs.get("to"), ["2026-12-29T10:00:00Z"])
+            return real_payload
+
+        v1 = bot.fetch_window_open_equity(runtime, today, self.ts_day1_10, api_fn=fake_api)
+        v2 = bot.fetch_window_open_equity(runtime, today, self.ts_day1_10 + 60.0, api_fn=fake_api)
+        self.assertEqual(v1, 100000.0)
+        self.assertEqual(v2, 100000.0)
+        self.assertEqual(calls, 1)  # cached within TTL
+
+        # Within 60s after midnight UTC, `from` steps back 1 day so `to > from` holds strictly.
+        ts_midnight = bot.parse_iso_ts("2026-12-29T00:00:15Z")
+        runtime_mid = bot.BotRuntime(cfg=self.cfg, api_key="secret", persisted=bot.PersistedState(commit8=self.cfg.commit8))
+
+        def fake_api_midnight(base_url: str, api_key: str, path: str, payload: dict[str, object] | None = None) -> dict[str, object]:
+            qs = parse_qs(urlsplit(path).query)
+            self.assertEqual(qs.get("class"), ["crypto"])
+            self.assertEqual(qs.get("from"), ["2026-12-28T00:00:00Z"])
+            self.assertEqual(qs.get("to"), ["2026-12-29T00:00:15Z"])
+            return real_payload
+
+        self.assertEqual(bot.fetch_window_open_equity(runtime_mid, today, ts_midnight, api_fn=fake_api_midnight), 100000.0)
+
+        # Network error falls back gracefully without raising.
+        runtime_err = bot.BotRuntime(cfg=self.cfg, api_key="secret", persisted=bot.PersistedState(commit8=self.cfg.commit8))
+        self.assertIsNone(
+            bot.fetch_window_open_equity(
+                runtime_err,
+                today,
+                self.ts_day1_10,
+                api_fn=lambda *a: (_ for _ in ()).throw(RuntimeError("offline")),
+            )
+        )
+
+    def test_utc_day_profit_banking_restart_persistence_and_rollover(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            p = bot.PersistedState(commit8=self.cfg.commit8)
+            # Early in day: +1.0% stays open.
+            st1 = bot.update_utc_day_state(p, 10_100.0, self.cfg, self.ts_day1_10, window_open_equity=10_000.0)
+            self.assertFalse(st1["flatten_all"])
+            self.assertEqual(st1["open_equity_source"], "window_api")
+            # At 19:00 UTC: +1.0% still stays open.
+            st2 = bot.update_utc_day_state(p, 10_100.0, self.cfg, self.ts_day1_19)
+            self.assertFalse(st2["flatten_all"])
+            # At 20:00 UTC: +1.0% locks flat until next UTC day!
+            st3 = bot.update_utc_day_state(p, 10_100.0, self.cfg, self.ts_day1_20)
+            self.assertTrue(st3["locked"])
+            self.assertTrue(st3["flatten_all"])
+            self.assertTrue(st3["guard_reason"].startswith("utc_day_late_profit_bank:"))
+            p.save(state_path, now_ts=self.ts_day1_20)
+
+            # Restart on same UTC day preserves lock even if equity drops back to +0.2%.
+            p_reloaded = bot.PersistedState.load(state_path, self.cfg.commit8)
+            st4 = bot.update_utc_day_state(p_reloaded, 10_020.0, self.cfg, self.ts_day1_20 + 600.0)
+            self.assertTrue(st4["locked"])
+            self.assertTrue(st4["flatten_all"])
+
+            # Rollover to next UTC day resets lock and cooldown flags cleanly.
+            st5 = bot.update_utc_day_state(p_reloaded, 10_020.0, self.cfg, self.ts_day2_00)
+            self.assertFalse(st5["locked"])
+            self.assertFalse(st5["flatten_all"])
+            self.assertEqual(st5["utc_day"], "2026-12-30")
+
+        # +2.4% locks anytime (e.g., 10:00 UTC).
+        p2 = bot.PersistedState(commit8=self.cfg.commit8)
+        st_hi = bot.update_utc_day_state(p2, 10_240.0, self.cfg, self.ts_day1_10, window_open_equity=10_000.0)
+        self.assertTrue(st_hi["locked"])
+        self.assertTrue(st_hi["guard_reason"].startswith("utc_day_profit_bank:"))
+
+    def test_utc_day_loss_cooldown_and_full_day_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            p = bot.PersistedState(commit8=self.cfg.commit8)
+            # -0.85% triggers 4h (14400s) cooldown.
+            st1 = bot.update_utc_day_state(p, 9_915.0, self.cfg, self.ts_day1_10, window_open_equity=10_000.0)
+            self.assertFalse(st1["locked"])
+            self.assertTrue(st1["cooldown_active"])
+            self.assertTrue(st1["flatten_all"])
+            self.assertAlmostEqual(p.utc_day_cooldown_until, self.ts_day1_10 + 14_400.0, places=3)
+            p.save(state_path, now_ts=self.ts_day1_10)
+
+            # Restart after 2h keeps cooldown active WITHOUT extending it further.
+            p_re = bot.PersistedState.load(state_path, self.cfg.commit8)
+            st2 = bot.update_utc_day_state(p_re, 9_915.0, self.cfg, self.ts_day1_10 + 7_200.0)
+            self.assertTrue(st2["cooldown_active"])
+            self.assertAlmostEqual(p_re.utc_day_cooldown_until, self.ts_day1_10 + 14_400.0, places=3)
+
+            # After 4h passes while flat at -0.85%, cooldown expires (no infinite loop!).
+            st3 = bot.update_utc_day_state(p_re, 9_915.0, self.cfg, self.ts_day1_10 + 14_401.0)
+            self.assertFalse(st3["cooldown_active"])
+            self.assertFalse(st3["flatten_all"])
+
+            # Deeper drop to -1.2% locks flat for rest of UTC day.
+            st4 = bot.update_utc_day_state(p_re, 9_880.0, self.cfg, self.ts_day1_10 + 15_000.0)
+            self.assertTrue(st4["locked"])
+            self.assertTrue(st4["flatten_all"])
+            self.assertTrue(st4["guard_reason"].startswith("utc_day_loss_lock:"))
+
+    def test_min_hold_sec_suppresses_only_trend_exit_hysteresis(self) -> None:
+        # Flat base followed by mild climb and sharp-enough final pullback so trend_z <= -0.30
+        # while ret_slow stays >= -0.0028 (isolating trend_exit_hysteresis from slow_trend_reversal).
+        series = [100.0] * 10 + [100.02 * (1.0 + 0.0005 * i) for i in range(10)] + [100.55, 100.40, 100.25, 100.12, 100.02, 99.96, 99.92, 99.90]
+        pos = bot.PositionInfo(qty=1.0, qty_text="1", entry_price=100.05)
+
+        d_after_hold = bot.evaluate_signal("BTC-PERP.HYPERLIQUID", series, self.cfg, position=pos, hold_sec=901.0)
+        self.assertEqual(d_after_hold.action, "exit_long")
+        self.assertEqual(d_after_hold.reason, "trend_exit_hysteresis")
+
+        d_in_hold = bot.evaluate_signal("BTC-PERP.HYPERLIQUID", series, self.cfg, position=pos, hold_sec=300.0)
+        self.assertEqual(d_in_hold.action, "hold_long")
+        self.assertEqual(d_in_hold.reason, "min_hold_suppress_hysteresis")
+
+        # UTC-day guard, stop-loss, trailing lock, and slow_trend_reversal all bypass min_hold_sec!
+        d_utc = bot.evaluate_signal(
+            "BTC-PERP.HYPERLIQUID",
+            series,
+            self.cfg,
+            position=pos,
+            hold_sec=5.0,
+            force_flatten_reason="utc_day_profit_bank:0.0250>=0.0240",
+        )
+        self.assertEqual(d_utc.action, "exit_long")
+        self.assertTrue(d_utc.reason.startswith("utc_day_profit_bank:"))
+
+        sharp_down = _make_trend_series(base=100.0, bars=28, drift=-0.0005, amp=0.0002)
+        pos_rev = bot.PositionInfo(qty=1.0, qty_text="1", entry_price=sharp_down[-1])
+        d_rev = bot.evaluate_signal("BTC-PERP.HYPERLIQUID", sharp_down, self.cfg, position=pos_rev, hold_sec=5.0)
+        self.assertEqual(d_rev.action, "exit_long")
+        self.assertEqual(d_rev.reason, "slow_trend_reversal")
+
+    def test_top4_concurrent_positions_and_legacy_v2_continuity(self) -> None:
+        syms = (
+            "BTC-PERP.HYPERLIQUID",
+            "ETH-PERP.HYPERLIQUID",
+            "HYPE-PERP.HYPERLIQUID",
+            "ZEC-PERP.HYPERLIQUID",
+            "SOL-PERP.HYPERLIQUID",
+            "NEAR-PERP.HYPERLIQUID",
+        )
+        cfg = bot.BotConfig(commit8="abcd1234", symbols=syms)
+        # Load a legacy v2 state file without utc_day / opened_at fields.
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "v2_state.json"
+            state_path.write_text(json.dumps({"version": 2, "commit8": "abcd1234", "last_seq": 100, "peak_equity": 10000.0}))
+            persisted = bot.PersistedState.load(state_path, "abcd1234")
+        runtime = bot.BotRuntime(cfg=cfg, api_key="k", persisted=persisted)
+
+        quotes: dict[str, bot.MarketQuote] = {}
+        drifts = {
+            "BTC-PERP.HYPERLIQUID": 0.00050,
+            "ETH-PERP.HYPERLIQUID": 0.00060,
+            "HYPE-PERP.HYPERLIQUID": 0.00070,
+            "ZEC-PERP.HYPERLIQUID": 0.00080,
+            "SOL-PERP.HYPERLIQUID": -0.00065,
+            "NEAR-PERP.HYPERLIQUID": 0.00090,
+        }
+        for sym in syms:
+            s = _make_trend_series(base=100.0, bars=28, drift=drifts[sym], amp=0.0003)
+            runtime.history[sym] = deque(s[:-1], maxlen=128)
+            runtime.last_bar_bucket[sym] = int((self.ts_day1_10 - 300.0) // 300)
+            quotes[sym] = bot.MarketQuote(sym, s[-1], s[-1] * 0.9999, s[-1] * 1.0001, self.ts_day1_10, 1e9, "hl", 0.00005)
+
+        # Existing SOL short (from before v3, already sized near target) stays open without duplicate-open; only 3 new entries allowed!
+        positions = {"SOL-PERP.HYPERLIQUID": bot.PositionInfo(qty=-22.0, qty_text="-22", entry_price=100.0)}
+        plan = bot.plan_cycle(runtime, 10_000.0, 10_000.0, positions, quotes, self.ts_day1_10, window_open_equity=10_000.0)
+        self.assertEqual(len(plan["selected_new_entries"]), 3)
+        self.assertNotIn("SOL-PERP.HYPERLIQUID", plan["selected_new_entries"])
+        open_orders = [o for o in plan["planned_orders"] if o["position_effect"] == "open"]
+        self.assertEqual(len(open_orders), 3)
+        self.assertNotIn("SOL-PERP.HYPERLIQUID", {o["symbol"] for o in open_orders})
+        sig_by_sym = {s["symbol"]: s for s in plan["signals"]}
+        self.assertEqual(sig_by_sym["SOL-PERP.HYPERLIQUID"]["action"], "hold_short")
+        blocked = [s for s in plan["signals"] if s["reason"] == "max_concurrent_positions"]
+        self.assertEqual(len(blocked), 2)
+
+    def test_window_open_equity_rollover_clears_stale_cache(self) -> None:
+        day1 = "2026-12-29"
+        day2 = "2026-12-30"
+        ts_day2_early = bot.parse_iso_ts("2026-12-30T00:00:05Z")
+        runtime = bot.BotRuntime(cfg=self.cfg, api_key="secret", persisted=bot.PersistedState(commit8=self.cfg.commit8))
+        # Seed Day 1 cached open_equity.
+        v1 = bot.fetch_window_open_equity(
+            runtime,
+            day1,
+            self.ts_day1_20,
+            api_fn=lambda *a: {"splits": [{"day": day1, "open_equity": "10500.00"}]},
+        )
+        self.assertEqual(v1, 10500.0)
+
+        # Case A: Day 2 API error must NOT leak Day 1 open_equity.
+        v2_err = bot.fetch_window_open_equity(
+            runtime,
+            day2,
+            ts_day2_early,
+            api_fn=lambda *a: (_ for _ in ()).throw(RuntimeError("boom")),
+        )
+        self.assertIsNone(v2_err)
+        self.assertIsNone(runtime.window_open_equity)
+        self.assertEqual(runtime.window_fetched_at, 0.0)
+
+        # Case B: Re-seed Day 1, then Day 2 API succeeds before today's split exists -> must return None.
+        runtime.window_cache_date = day1
+        runtime.window_open_equity = 10500.0
+        runtime.window_fetched_at = self.ts_day1_20
+        runtime.window_attempted_at = self.ts_day1_20
+        v2_empty = bot.fetch_window_open_equity(
+            runtime,
+            day2,
+            ts_day2_early + 5.0,
+            api_fn=lambda *a: {"splits": [{"day": day1, "open_equity": "10500.00"}]},
+        )
+        self.assertIsNone(v2_empty)
+        self.assertIsNone(runtime.window_open_equity)
+
+    def test_short_reversal_during_min_hold_does_not_scale_up_size(self) -> None:
+        # Mild bullish climb where trend_z > +0.30 (around +1.5..+3.0) while ret_slow <= +0.0028.
+        series = [100.0] * 10 + [100.0 - 0.02 * i for i in range(1, 11)] + [99.82, 99.88, 99.94, 100.00, 100.06, 100.12, 100.18, 100.22]
+        short_pos = bot.PositionInfo(qty=-1.0, qty_text="-1", entry_price=series[-1])
+        d_rev = bot.evaluate_signal("ETH-PERP.HYPERLIQUID", series, self.cfg, position=short_pos, hold_sec=120.0)
+        self.assertEqual(d_rev.action, "hold_short")
+        self.assertEqual(d_rev.reason, "min_hold_suppress_hysteresis")
+        self.assertGreater(d_rev.trend_z or 0.0, 0.30)
+        # Expected minimum floor sharpe_daily=0.05 (NOT scaled up by 0.08 * abs(trend_z)).
+        eff_sigma = max(d_rev.sigma_daily or 0.0, self.cfg.min_daily_vol)
+        expected_min_mag = bot.compute_mppm_optimal_fraction(
+            expected_return=0.05 * eff_sigma,
+            variance=eff_sigma**2,
+            gamma=self.cfg.gamma,
+            shrinkage=self.cfg.sizing_shrinkage,
+            max_frac=self.cfg.max_asset_frac,
+        )
+        self.assertAlmostEqual(abs(d_rev.target_frac), expected_min_mag, places=9)
+
+    def test_same_side_adds_gated_by_slots_min_hold_and_entry_z(self) -> None:
+        # 1) Block same-side add when len(kept_held_symbols) > max_concurrent_positions (e.g. 5 held > 4).
+        syms5 = (
+            "BTC-PERP.HYPERLIQUID",
+            "ETH-PERP.HYPERLIQUID",
+            "HYPE-PERP.HYPERLIQUID",
+            "ZEC-PERP.HYPERLIQUID",
+            "SOL-PERP.HYPERLIQUID",
+        )
+        cfg5 = bot.BotConfig(commit8="abcd1234", symbols=syms5)
+        rt5 = bot.BotRuntime(cfg=cfg5, api_key="k", persisted=bot.PersistedState(commit8="abcd1234", peak_equity=10_000.0))
+        up = _make_trend_series(base=100.0, bars=28, drift=0.00055, amp=0.0003)
+        quotes5: dict[str, bot.MarketQuote] = {}
+        pos5: dict[str, bot.PositionInfo] = {}
+        for s in syms5:
+            rt5.history[s] = deque(up[:-1], maxlen=128)
+            rt5.last_bar_bucket[s] = int((self.ts_day1_10 - 300.0) // 300)
+            quotes5[s] = bot.MarketQuote(s, up[-1], up[-1] * 0.9999, up[-1] * 1.0001, self.ts_day1_10, 1e9, "hl", 0.00005)
+            pos5[s] = bot.PositionInfo(qty=5.0, qty_text="5", entry_price=up[-1])  # ~$500 each < $2200 target
+        plan5 = bot.plan_cycle(rt5, 10_000.0, 10_000.0, pos5, quotes5, self.ts_day1_10, window_open_equity=10_000.0)
+        self.assertEqual([o for o in plan5["planned_orders"] if o["position_effect"] == "open"], [])
+
+        # 2) Block same-side add during min_hold_suppress_hysteresis.
+        cfg1 = bot.BotConfig(commit8="abcd1234", symbols=("ETH-PERP.HYPERLIQUID",))
+        p_hold = bot.PersistedState(commit8="abcd1234", peak_equity=10_000.0, opened_at={"ETH-PERP.HYPERLIQUID": self.ts_day1_10 - 120.0})
+        rt_hold = bot.BotRuntime(cfg=cfg1, api_key="k", persisted=p_hold)
+        rev_series = [100.0] * 10 + [100.0 - 0.02 * i for i in range(1, 11)] + [99.82, 99.88, 99.94, 100.00, 100.06, 100.12, 100.18, 100.22]
+        rt_hold.history["ETH-PERP.HYPERLIQUID"] = deque(rev_series[:-1], maxlen=128)
+        rt_hold.last_bar_bucket["ETH-PERP.HYPERLIQUID"] = int((self.ts_day1_10 - 300.0) // 300)
+        q_hold = {"ETH-PERP.HYPERLIQUID": bot.MarketQuote("ETH-PERP.HYPERLIQUID", rev_series[-1], rev_series[-1] * 0.9999, rev_series[-1] * 1.0001, self.ts_day1_10, 1e9, "hl", 0.0)}
+        pos_hold = {"ETH-PERP.HYPERLIQUID": bot.PositionInfo(qty=-1.0, qty_text="-1", entry_price=rev_series[-1])}
+        plan_hold = bot.plan_cycle(rt_hold, 10_000.0, 10_000.0, pos_hold, q_hold, self.ts_day1_10, window_open_equity=10_000.0)
+        self.assertEqual([o for o in plan_hold["planned_orders"] if o["position_effect"] == "open"], [])
+
+        # 3) Block same-side add when abs(trend_z) < entry_z (1.00).
+        mild_series = [100.0] * 24 + [100.01, 100.015, 100.02, 100.018]
+        rt_lowz = bot.BotRuntime(cfg=cfg1, api_key="k", persisted=bot.PersistedState(commit8="abcd1234", peak_equity=10_000.0))
+        rt_lowz.history["ETH-PERP.HYPERLIQUID"] = deque(mild_series[:-1], maxlen=128)
+        rt_lowz.last_bar_bucket["ETH-PERP.HYPERLIQUID"] = int((self.ts_day1_10 - 300.0) // 300)
+        q_lowz = {"ETH-PERP.HYPERLIQUID": bot.MarketQuote("ETH-PERP.HYPERLIQUID", mild_series[-1], mild_series[-1] * 0.9999, mild_series[-1] * 1.0001, self.ts_day1_10, 1e9, "hl", 0.0)}
+        pos_lowz = {"ETH-PERP.HYPERLIQUID": bot.PositionInfo(qty=1.0, qty_text="1", entry_price=mild_series[-1])}
+        plan_lowz = bot.plan_cycle(rt_lowz, 10_000.0, 10_000.0, pos_lowz, q_lowz, self.ts_day1_10, window_open_equity=10_000.0)
+        self.assertLess(abs(plan_lowz["signals"][0]["trend_z"]), cfg1.entry_z)
+        self.assertEqual([o for o in plan_lowz["planned_orders"] if o["position_effect"] == "open"], [])
 
 
 if __name__ == "__main__":
